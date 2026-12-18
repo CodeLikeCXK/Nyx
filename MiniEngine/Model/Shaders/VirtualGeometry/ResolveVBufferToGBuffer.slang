@@ -11,9 +11,23 @@ struct ResolveVBufferToGBufferConstants
     uint ViewportHeight;
     uint ViewMode;
     float MaterialGradientScale;
+    uint VlmInstanceCount;
 };
 
 ConstantBuffer<ResolveVBufferToGBufferConstants> g_ResolveVBufferToGBuffer;
+
+// Hook for P2 VLM + SH Probe indirect fusion without bloating the G-Buffer.
+void SampleBakedIndirectAndSunVis(
+    float3 worldPos,
+    float3 worldNormal,
+    float2 lmUv,
+    out float3 outIndirectIrradiance,
+    out float outStaticSunVis)
+{
+    const float unusedInputs = (worldPos.x + worldNormal.x + lmUv.x) * 0.0f;
+    outIndirectIrradiance = float3(unusedInputs, 0.0f, 0.0f);
+    outStaticSunVis = 1.0f;
+}
 
 struct VSOutput
 {
@@ -58,6 +72,15 @@ float4 SampleTextureWithDerivs(
     const float2 scaledDx = uv_dx * gradientScale;
     const float2 scaledDy = uv_dy * gradientScale;
 
+#ifdef NYX_SM62_BINDLESS
+    if ((binding.Flags & MATERIAL_BINDING_FLAG_VIRTUAL_TEXTURE) != 0u)
+    {
+        float unusedMinLodClamp = 0.0f;
+        bool unusedMissed = false;
+        return SampleVirtualTextureGrad(
+            binding, texture, texSampler, uv, scaledDx, scaledDy, unusedMinLodClamp, unusedMissed);
+    }
+#else
     if ((binding.Flags & MATERIAL_BINDING_FLAG_VIRTUAL_TEXTURE) != 0u &&
         binding.FeedbackDescriptorIndex != MATERIAL_INVALID_DESCRIPTOR_INDEX)
     {
@@ -71,6 +94,7 @@ float4 SampleTextureWithDerivs(
         return SampleVirtualTextureGrad(
             binding, texture, texSampler, uv, scaledDx, scaledDy, unusedMinLodClamp, unusedMissed);
     }
+#endif
 
     return texture.SampleGrad(texSampler, uv, scaledDx, scaledDy);
 }
@@ -90,7 +114,11 @@ float4 SampleTextureWithDerivs(
         return fallbackValue;
     }
 
+#ifdef NYX_SM62_BINDLESS
+    Texture2D<float4> tex = GetSm62MaterialTexture2D(binding.TextureDescriptorIndex);
+#else
     Texture2D<float4> tex = GetNonUniformResourceDescriptorHandle<Texture2D<float4>>(binding.TextureDescriptorIndex);
+#endif
     SamplerState samp = GetNonUniformSamplerDescriptor(binding.SamplerDescriptorIndex);
     return SampleTextureWithDerivs(vsOutput, tex, samp, binding, psoFlags);
 }
@@ -337,15 +365,28 @@ void computeMain(uint2 DTid : SV_DispatchThreadID)
         if (viewMode >= VIEW_MODE_SHOW_VSM_PAGE_STATE)
             return;
 
-        Texture2D<uint2> VBuffer = GetVBufferSRV();
         RWTexture2D<float4> SceneColorUAV = GetSceneColorUAV();
+#ifdef VISBUFFER_32BIT
+        const float hwDepth = GetSceneDepthSRV()[DTid];
+#ifdef NYX_SM62_BINDLESS
+        const uint visR32 = GetVBufferR32SRV()[DTid];
+#else
+        const uint visR32 = GetBindlessResourceHandle<Texture2D<uint>>(SRV_VBUFFER)[DTid];
+#endif
+        const bool hasSurface = (hwDepth > 0.0f && visR32 != 0xFFFFFFFFu);
+        const uint primitiveIndex = visR32 & 0x7Fu;
+        const uint commandIndex = visR32 >> 7u;
+#else
+        Texture2D<uint2> VBuffer = GetVBufferSRV();
         uint2 VBufferRaw = VBuffer[DTid];
+        const bool hasSurface = (VBufferRaw.g > 0u);
+        const uint primitiveIndex = VBufferRaw.r & 0x7Fu;
+        const uint commandIndex = VBufferRaw.r >> 7u;
+#endif
 
-        if (VBufferRaw.g > 0)
+        if (hasSurface)
         {
             VSOutput vsOutput;
-            uint primitiveIndex = VBufferRaw.r & 0x7F;
-            uint commandIndex = (VBufferRaw.r >> 7);
 
             VisibleMeshletPayload payload = GetVisibleMeshletPayload(commandIndex);
             InstanceConstant inst = LoadInstanceConstant(payload.InstanceIndex);
@@ -487,6 +528,7 @@ void computeMain(uint2 DTid : SV_DispatchThreadID)
             RWTexture2D<float2> GBufferAUAV = GetGBufferAUAV();
             RWTexture2D<float4> GBufferBUAV = GetGBufferBUAV();
             RWTexture2D<float4> GBufferCUAV = GetGBufferCUAV();
+            RWTexture2D<float2> GBufferLMUAV = GetGBufferLMUAV();
 
             SceneColorUAV[DTid] = float4(MatProps.Emissive, 1.0f);
             GBufferAUAV[DTid] = EncodeOctahedralNormal(MatProps.Normal);
@@ -495,10 +537,29 @@ void computeMain(uint2 DTid : SV_DispatchThreadID)
                 saturate(MatProps.Metallic),
                 saturate(MatProps.Roughness),
                 EncodeOctahedralNormal(geometricNormalWS));
+
+            float2 outAtlasLmUv = float2(0.0f, 0.0f);
+            if (g_ResolveVBufferToGBuffer.VlmInstanceCount > 0u &&
+                vertexAttrs[0].lmUv.x >= 0.0f &&
+                vertexAttrs[1].lmUv.x >= 0.0f &&
+                vertexAttrs[2].lmUv.x >= 0.0f)
+            {
+                const float2 lmUv =
+                    vertexAttrs[0].lmUv * barycentris.Value.x +
+                    vertexAttrs[1].lmUv * barycentris.Value.y +
+                    vertexAttrs[2].lmUv * barycentris.Value.z;
+                const uint lutIdx = inst.MeshBufferIdx % g_ResolveVBufferToGBuffer.VlmInstanceCount;
+                const float4 xf = GetVlmInstanceLutSRV()[lutIdx]; // xy = ScaleUV, zw = OffsetUV
+                if (xf.x > 0.0f && xf.y > 0.0f)
+                    outAtlasLmUv = saturate(xf.zw + lmUv * xf.xy);
+            }
+            GBufferLMUAV[DTid] = outAtlasLmUv;
         }
-        else if (viewMode != VIEW_MODE_LIT)
+        else
         {
-            SceneColorUAV[DTid] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            GetGBufferLMUAV()[DTid] = float2(0.0f, 0.0f);
+            if (viewMode != VIEW_MODE_LIT)
+                SceneColorUAV[DTid] = float4(0.0f, 0.0f, 0.0f, 1.0f);
         }
     }
 }

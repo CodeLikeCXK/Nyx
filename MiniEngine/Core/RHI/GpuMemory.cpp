@@ -1,7 +1,9 @@
 #include "pch.h"
 #include "GpuMemory.h"
 #include "GraphicsCore.h"
+#include "DeviceCaps.h"
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
@@ -20,6 +22,7 @@ namespace GpuMemory
         ComPtr<D3D12MA::Allocator> s_Allocator;
         std::array<ComPtr<D3D12MA::Pool>, kPoolCount> s_Pools;
         bool s_RenderTargetsAllowsNonRtDs = false;
+        UmaBudgetConfig s_UmaBudget = {};
 
         size_t PoolIndex(GpuMemoryPool pool)
         {
@@ -240,12 +243,67 @@ namespace GpuMemory
             ASSERT_SUCCEEDED(CreateNamedPool(GpuMemoryPool::VgGeometryChunks, poolDesc, L"VgGeometryChunks"));
         }
 
+        // VlmPhysicalTilePool: locked 128 KiB dual-layer VLM physical tile cache.
+        {
+            D3D12MA::POOL_DESC poolDesc = {};
+            poolDesc.Flags = D3D12MA::POOL_FLAG_ALWAYS_COMMITTED;
+            poolDesc.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
+            poolDesc.HeapFlags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | notZeroedFlag;
+            poolDesc.BlockSize = 0;
+            poolDesc.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_NORMAL;
+            ASSERT_SUCCEEDED(CreateNamedPool(GpuMemoryPool::VlmPhysicalTilePool, poolDesc, L"VlmPhysicalTilePool"));
+        }
+
+        // ProbeVolumePool: compact SH9 irradiance probe grid & dynamic indirect resources.
+        {
+            D3D12MA::POOL_DESC poolDesc = {};
+            poolDesc.Flags = D3D12MA::POOL_FLAG_NONE;
+            poolDesc.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
+            poolDesc.HeapFlags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | notZeroedFlag;
+            poolDesc.BlockSize = 0;
+            poolDesc.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
+            ASSERT_SUCCEEDED(CreateNamedPool(GpuMemoryPool::ProbeVolumePool, poolDesc, L"ProbeVolumePool"));
+        }
+
         Utility::Printf(
             "D3D12MA initialized: ResourceHeapTier=%u, TightAlignment=%s, NotZeroed=%s, UMA=%s\n",
             static_cast<uint32_t>(heapTier),
             s_Allocator->IsTightAlignmentSupported() ? "true" : "false",
             notZeroedSupported ? "true" : "false",
             s_Allocator->IsUMA() ? "true" : "false");
+    }
+
+    void ApplyUmaBudgetCaps(const Graphics::DeviceCaps& caps)
+    {
+        UmaBudgetConfig cfg = {};
+        const bool isConstrainedUma =
+            caps.IsUMA || (caps.Tier == Graphics::FeatureTier::Compatibility);
+        cfg.Active = isConstrainedUma;
+
+        if (isConstrainedUma)
+        {
+            constexpr uint64_t kMiB = 1024ull * 1024ull;
+            const uint64_t budgetLimit = (caps.LocalBudgetBytes > 0)
+                ? (caps.LocalBudgetBytes * 3ull) / 4ull
+                : (1536ull * kMiB);
+            cfg.TotalCapBytes = std::clamp(budgetLimit, 768ull * kMiB, 1536ull * kMiB);
+            cfg.VlmPoolCapBytes = (cfg.TotalCapBytes >= 1280ull * kMiB) ? (48ull * kMiB) : (32ull * kMiB);
+            cfg.VlmUploadRingCapBytes = (cfg.TotalCapBytes >= 1280ull * kMiB) ? (4ull * kMiB) : (2ull * kMiB);
+        }
+        else
+        {
+            constexpr uint64_t kMiB = 1024ull * 1024ull;
+            cfg.TotalCapBytes = (caps.LocalBudgetBytes > 0) ? caps.LocalBudgetBytes : (4096ull * kMiB);
+            cfg.VlmPoolCapBytes = 64ull * kMiB;
+            cfg.VlmUploadRingCapBytes = 8ull * kMiB;
+        }
+
+        s_UmaBudget = cfg;
+    }
+
+    UmaBudgetConfig GetUmaBudgetCaps()
+    {
+        return s_UmaBudget;
     }
 
     void Shutdown()
@@ -609,27 +667,37 @@ namespace GpuMemory
         readPool(GpuMemoryPool::VtResidentTails, outSnapshot.VtResidentTails);
         readPool(GpuMemoryPool::VtPhysicalTilePool, outSnapshot.VtPhysicalTilePool);
         readPool(GpuMemoryPool::VgGeometryChunks, outSnapshot.VgGeometryChunks);
+        readPool(GpuMemoryPool::VlmPhysicalTilePool, outSnapshot.VlmPhysicalTilePool);
+        readPool(GpuMemoryPool::ProbeVolumePool, outSnapshot.ProbeVolumePool);
 
         const uint32_t customBlocks =
             outSnapshot.RenderTargets.BlockCount +
             outSnapshot.VtResidentTails.BlockCount +
             outSnapshot.VtPhysicalTilePool.BlockCount +
-            outSnapshot.VgGeometryChunks.BlockCount;
+            outSnapshot.VgGeometryChunks.BlockCount +
+            outSnapshot.VlmPhysicalTilePool.BlockCount +
+            outSnapshot.ProbeVolumePool.BlockCount;
         const uint32_t customAllocs =
             outSnapshot.RenderTargets.AllocationCount +
             outSnapshot.VtResidentTails.AllocationCount +
             outSnapshot.VtPhysicalTilePool.AllocationCount +
-            outSnapshot.VgGeometryChunks.AllocationCount;
+            outSnapshot.VgGeometryChunks.AllocationCount +
+            outSnapshot.VlmPhysicalTilePool.AllocationCount +
+            outSnapshot.ProbeVolumePool.AllocationCount;
         const uint64_t customBlockBytes =
             outSnapshot.RenderTargets.BlockBytes +
             outSnapshot.VtResidentTails.BlockBytes +
             outSnapshot.VtPhysicalTilePool.BlockBytes +
-            outSnapshot.VgGeometryChunks.BlockBytes;
+            outSnapshot.VgGeometryChunks.BlockBytes +
+            outSnapshot.VlmPhysicalTilePool.BlockBytes +
+            outSnapshot.ProbeVolumePool.BlockBytes;
         const uint64_t customAllocBytes =
             outSnapshot.RenderTargets.AllocationBytes +
             outSnapshot.VtResidentTails.AllocationBytes +
             outSnapshot.VtPhysicalTilePool.AllocationBytes +
-            outSnapshot.VgGeometryChunks.AllocationBytes;
+            outSnapshot.VgGeometryChunks.AllocationBytes +
+            outSnapshot.VlmPhysicalTilePool.AllocationBytes +
+            outSnapshot.ProbeVolumePool.AllocationBytes;
 
         outSnapshot.StaticDefault.BlockCount = SaturatingSub(outSnapshot.Budget.LocalStats.BlockCount, customBlocks);
         outSnapshot.StaticDefault.AllocationCount = SaturatingSub(outSnapshot.Budget.LocalStats.AllocationCount, customAllocs);

@@ -2,24 +2,29 @@
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
     <NyxSlangRoot>$(MSBuildThisFileDirectory)..\ThirdParty\Slang\</NyxSlangRoot>
+    <NyxEnableRuntimeSlang Condition="'$(NyxEnableRuntimeSlang)'=='' And '$(Platform)'=='x64'">true</NyxEnableRuntimeSlang>
+    <NyxEnableRuntimeSlang Condition="'$(NyxEnableRuntimeSlang)'==''">false</NyxEnableRuntimeSlang>
   </PropertyGroup>
   <Import Project="$(NyxSlangRoot)NyxSlangSdk.props" Condition="Exists('$(NyxSlangRoot)NyxSlangSdk.props')" />
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>$(NyxSlangRoot)include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions Condition="'$(NyxEnableRuntimeSlang)'=='true'">NYX_ENABLE_RUNTIME_SLANG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(NyxEnableRuntimeSlang)'!='true'">NYX_ENABLE_RUNTIME_SLANG=0;NYX_USE_PRECOMPILED_SHADERS=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories Condition="'$(NyxEnableRuntimeSlang)'=='true'">$(NyxSlangRoot)include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
-    <Link Condition="'$(ConfigurationType)'=='Application'">
+    <Link Condition="'$(ConfigurationType)'=='Application' And '$(NyxEnableRuntimeSlang)'=='true'">
       <AdditionalDependencies>$(NyxSlangRoot)lib\slang.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
-  <Target Name="NyxValidateSlangSdk" BeforeTargets="PrepareForBuild">
+  <Target Name="NyxValidateSlangSdk" BeforeTargets="PrepareForBuild"
+          Condition="'$(NyxEnableRuntimeSlang)'=='true'">
     <Error Condition="'$(NyxSlangVersion)'=='' Or '$(NyxSlangSha256)'=='' Or '$(NyxSlangModuleDirectory)'==''"
            Text="Missing or incomplete Slang SDK manifest at $(NyxSlangRoot)NyxSlangSdk.props." />
     <Error Condition="!Exists('$(NyxSlangRoot)include\slang.h') Or !Exists('$(NyxSlangRoot)lib\slang.lib')"
            Text="Slang SDK $(NyxSlangVersion) is missing its headers or import library in $(NyxSlangRoot)." />
   </Target>
   <Target Name="NyxCopySlangRuntime" AfterTargets="Build" DependsOnTargets="NyxValidateSlangSdk"
-          Condition="'$(ConfigurationType)'=='Application'">
+          Condition="'$(ConfigurationType)'=='Application' And '$(NyxEnableRuntimeSlang)'=='true'">
     <ItemGroup>
       <NyxSlangRuntime Include="$(NyxSlangRoot)bin\slang.dll;$(NyxSlangRoot)bin\slang-compiler.dll;$(NyxSlangRoot)bin\slang-rt.dll" />
       <NyxSlangModule Include="$(NyxSlangRoot)bin\$(NyxSlangModuleDirectory)\**\*" />

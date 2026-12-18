@@ -13,6 +13,7 @@
 //
 
 #include "LightManager.h"
+#include "DynamicLocalLightArray.h"
 #include "PipelineState.h"
 #include "RootSignature.h"
 #include "CommandContext.h"
@@ -21,6 +22,11 @@
 #include "Model.h"
 #include "Renderer.h"
 #include "VirtualShadowMap.h"
+#include "CsmShadowBackend.h"
+#include "VirtualLightmapSystem.h"
+#include "ProbeVolumeSystem.h"
+#include "TextureStreaming.h"
+#include "LightingPolicy.h"
 #include "TemporalEffects.h"
 #include "ConstantBuffers.h"
 #include "IBL.h"
@@ -94,6 +100,7 @@ namespace Lighting
 {
     IntVar LightGridDim("Application/Forward+/Light Grid Dim", 16, kMinLightGridDim, 32, 8 );
     NumVar IBLIntensity("Viewer/Lighting/IBL Intensity", 1.0f, 0.0f, 8.0f, 0.05f);
+    BoolVar ShowSh9ProbeSpheres("Visualize/Show SH9 Probe Spheres", false);
 
     ComputePSO m_FillLightGridCS_8(L"Fill Light Grid 8 CS");
     ComputePSO m_FillLightGridCS_16(L"Fill Light Grid 16 CS");
@@ -120,6 +127,7 @@ namespace Lighting
 
     ComputePSO m_DeferredLightingPSO(L"Deferred Lighting PSO");
     std::shared_ptr<Program> m_DeferredLightingProgram;
+    StructuredBuffer m_DummySh9ProbeBuffer;
     bool s_LocalLightResourcesInitialized = false;
 
     bool EnsureLocalLightResources(void);
@@ -170,18 +178,34 @@ bool Lighting::EnsureLocalLightResources(void)
 
 void Lighting::InitializeResources( void )
 {
+    const bool useSm62 = ProgramUtils::ShouldUseSm62Shaders();
     ProgramDesc deferredLightingDesc = ProgramUtils::MakeComputeDesc(
         Renderer::GetModelShaderPath("Lighting/DeferredLighting.slang"),
         "computeMain",
         ProgramUtils::BindlessMode::ResourceHeap);
-    deferredLightingDesc.AddRootBufferSRV("g_VsmShadowViews");
-    deferredLightingDesc.AddRootBufferSRV("g_DirectionalVsmClipmaps");
-    deferredLightingDesc.AddRootBufferSRV("g_VsmResidencyStates");
-    deferredLightingDesc.AddRootBufferSRV("g_DirectionalVsmAddresses");
-    deferredLightingDesc.AddRootBufferSRV("g_VsmProjections");
-    deferredLightingDesc.AddRootBufferSRV("g_VsmPageRequestMask");
-    deferredLightingDesc.AddRootBufferSRV("g_VsmPageTable");
-    deferredLightingDesc.AddRootBufferSRV("g_VsmPhysicalPageMetadata");
+    if (useSm62)
+    {
+        deferredLightingDesc.AddDefine("HYBRID_DYNAMIC_LIGHTS", "1");
+        deferredLightingDesc.AddDefine("BAKED_LIGHTING", "1");
+        deferredLightingDesc.AddRootBufferSRV("g_Sh9ProbeGrid");
+
+        if (m_DummySh9ProbeBuffer.GetResource() == nullptr)
+        {
+            const float zeroProbe[31] = {};
+            m_DummySh9ProbeBuffer.Create(L"Dummy Sh9ProbeBuffer", 1u, sizeof(zeroProbe), zeroProbe);
+        }
+    }
+    else
+    {
+        deferredLightingDesc.AddRootBufferSRV("g_VsmShadowViews");
+        deferredLightingDesc.AddRootBufferSRV("g_DirectionalVsmClipmaps");
+        deferredLightingDesc.AddRootBufferSRV("g_VsmResidencyStates");
+        deferredLightingDesc.AddRootBufferSRV("g_DirectionalVsmAddresses");
+        deferredLightingDesc.AddRootBufferSRV("g_VsmProjections");
+        deferredLightingDesc.AddRootBufferSRV("g_VsmPageRequestMask");
+        deferredLightingDesc.AddRootBufferSRV("g_VsmPageTable");
+        deferredLightingDesc.AddRootBufferSRV("g_VsmPhysicalPageMetadata");
+    }
 
     SamplerDesc cubeMapSamplerDesc;
     cubeMapSamplerDesc.MaxAnisotropy = 8;
@@ -363,6 +387,7 @@ void Lighting::Shutdown(void)
     m_LightGridBitMask.Destroy();
     m_LightShadowArray.Destroy();
     m_LightShadowTempBuffer.Destroy();
+    m_DummySh9ProbeBuffer.Destroy();
     s_LocalLightResourcesInitialized = false;
 }
 
@@ -461,6 +486,8 @@ void Lighting::RenderDeferredLighting(
     Context.TransitionResource(g_GBufferA, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Context.TransitionResource(g_GBufferB, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Context.TransitionResource(g_GBufferC, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    Context.TransitionResource(g_GBufferLM, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    TextureStreaming::TransitionVlmResourcesToShaderResource(Context);
 
     Context.TransitionResource(g_SSAOFullScreen, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
@@ -475,10 +502,16 @@ void Lighting::RenderDeferredLighting(
     Context.TransitionResource(g_IBLDiffuseLDMap, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Context.TransitionResource(g_IBLSpecularLDMap, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Context.TransitionResource(g_IBLLut, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    Context.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     Context.TransitionResource(g_SceneColorBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-   
+    const Renderer::LightingPolicy* lightingPolicy = Renderer::GetActiveLightingPolicy();
+    const uint32_t lightingModeVal = (lightingPolicy != nullptr)
+        ? static_cast<uint32_t>(lightingPolicy->GetEffectiveMode())
+        : static_cast<uint32_t>(Renderer::LightingMode::DynamicFallback);
+    const bool showProbes = static_cast<bool>(ShowSh9ProbeSpheres) || (viewMode == 13u);
+
     const Renderer::ViewConstants& viewConstants = view.GetConstants();
     const float projectionScaleY = std::fabs(static_cast<float>(viewConstants.ProjMatrix.GetY().GetY()));
     ProgramVar constants = binder["g_DeferredLighting"];
@@ -498,7 +531,56 @@ void Lighting::RenderDeferredLighting(
     constants["EnableLocalLights"].Set(s_LocalLightResourcesInitialized ? 1u : 0u);
     constants["ViewMode"].Set(viewMode);
     constants["ScreenRayLengthMultiplier"].Set(projectionScaleY > 0.0f ? 1.0f / projectionScaleY : 0.0f);
-    Renderer::VirtualShadowMap::BindSamplingResources(Context, binder);
+    constants["LightingMode"].Set(lightingModeVal);
+    constants["ShowSh9ProbeSpheres"].Set(showProbes ? 1u : 0u);
+    if (m_DeferredLightingProgram->FindBinding("g_VsmShadowViews") != nullptr)
+        Renderer::VirtualShadowMap::BindSamplingResources(Context, binder);
+    if (m_DeferredLightingProgram->FindBinding("g_HybridDynamicLights") != nullptr)
+        Renderer::GetHybridDynamicLights().BindConstantBuffer(binder);
+
+    if (m_DeferredLightingProgram->FindBinding("g_CsmConstants") != nullptr)
+    {
+        if (auto* csmBackend = dynamic_cast<Renderer::CsmShadowBackend*>(Renderer::GetShadowBackend()))
+        {
+            csmBackend->BindSamplingResources(Context, binder);
+        }
+        else
+        {
+            binder["g_CsmConstants"]["Enabled"].Set(0u);
+            binder["g_CsmConstants"]["CascadeCount"].Set(0u);
+        }
+    }
+
+    if (m_DeferredLightingProgram->FindBinding("g_VlmConstants") != nullptr)
+    {
+        const Renderer::VirtualLightmapSystem* vlm = Renderer::GetActiveVirtualLightmapSystem();
+        if (vlm != nullptr && vlm->IsLoaded() && vlm->HasGpuResources())
+        {
+            vlm->BindToResolvePass(binder);
+        }
+        else
+        {
+            binder["g_VlmConstants"]["VlmLoaded"].Set(0u);
+        }
+    }
+
+    if (m_DeferredLightingProgram->FindBinding("g_ProbeGridConstants") != nullptr)
+    {
+        const Renderer::ProbeVolumeSystem* probes = Renderer::GetActiveProbeVolumeSystem();
+        if (probes != nullptr && probes->IsLoaded())
+        {
+            probes->BindToLightingPass(binder);
+        }
+        else
+        {
+            binder["g_ProbeGridConstants"]["ProbeCount"].Set(0u);
+            binder["g_ProbeGridConstants"]["GridDim"].Set(DirectX::XMUINT3(0u, 0u, 0u));
+            if (m_DummySh9ProbeBuffer.GetResource() != nullptr)
+                binder.SetRootBufferSRV("g_Sh9ProbeGrid", m_DummySh9ProbeBuffer);
+        }
+        binder["g_ProbeGridConstants"]["VisualizeSpheres"].Set(showProbes ? 1u : 0u);
+    }
+
     SetCommonResources(binder, frame);
     binder.Apply();
 

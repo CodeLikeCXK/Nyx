@@ -27,6 +27,7 @@ namespace Graphics
     ColorBuffer g_GBufferA;
     ColorBuffer g_GBufferB;
     ColorBuffer g_GBufferC;
+    ColorBuffer g_GBufferLM;
     ColorBuffer g_IBLCubeMap;
     ColorBuffer g_IBLDiffuseLDMap;
     ColorBuffer g_IBLSpecularLDMap;
@@ -238,6 +239,7 @@ void Graphics::DestroySceneBuffers()
     g_GBufferA.Destroy();
     g_GBufferB.Destroy();
     g_GBufferC.Destroy();
+    g_GBufferLM.Destroy();
     g_ReconstructionVelocity.Destroy();
     g_VelocityBuffer.Destroy();
     g_VisibilityBuffer.Destroy();
@@ -282,6 +284,7 @@ void Graphics::CreateSceneBuffers( uint32_t bufferWidth, uint32_t bufferHeight )
         g_GBufferA.Create( L"GBufferA", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16_UNORM, esram );
         g_GBufferB.Create( L"GBufferB", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, esram );
         g_GBufferC.Create( L"GBufferC", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R8G8B8A8_UNORM, esram );
+        g_GBufferLM.Create( L"GBufferLM", bufferWidth, bufferHeight, 1, DXGI_FORMAT_R16G16_UNORM, esram );
         // IBL textures are independent of render resolution and allocated in GpuMemoryPool::Default
         // so they never pin 64 MiB blocks in the RenderTargets pool across window/DLSS resizes.
         if (g_IBLCubeMap.GetResource() == nullptr)
@@ -387,6 +390,7 @@ void Graphics::DestroyRenderingBuffers()
     g_GBufferA.Destroy();
     g_GBufferB.Destroy();
     g_GBufferC.Destroy();
+    g_GBufferLM.Destroy();
     g_IBLCubeMap.Destroy();
     g_IBLDiffuseLDMap.Destroy();
     g_IBLSpecularLDMap.Destroy();

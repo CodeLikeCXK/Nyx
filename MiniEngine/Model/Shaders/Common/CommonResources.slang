@@ -25,6 +25,7 @@
 #define PSO_ALPHA_TEST        0x0040
 #define PSO_TWO_SIDED         0x0080
 #define PSO_HAS_SKIN          0x0100
+#define PSO_HAS_LM_UV         0x0200
 
 #define MAT_FLAG_TWO_SIDED             0x00000020
 #define MAT_FLAG_ALPHA_TEST            0x00000040
@@ -50,6 +51,54 @@ uint GetBindlessResourceIndex(uint bindlessIndex)
     return g_CommonResources.BindlessResourcesBaseIndex + bindlessIndex;
 }
 
+#ifdef NYX_SM62_BINDLESS
+Texture2D<float4> g_Sm62Tex2DFloat4[] : register(t0, space10);
+Texture2D<float> g_Sm62Tex2DFloat[] : register(t0, space11);
+Texture2D<float2> g_Sm62Tex2DFloat2[] : register(t0, space12);
+Texture2D<uint2> g_Sm62Tex2DUint2[] : register(t0, space13);
+TextureCube<float3> g_Sm62TexCubeFloat3[] : register(t0, space14);
+Texture2DArray<float> g_Sm62Tex2DArrayFloat[] : register(t0, space15);
+ByteAddressBuffer g_Sm62ByteAddressSRV[] : register(t0, space16);
+StructuredBuffer<LightData> g_Sm62LightDataSRV[] : register(t0, space17);
+StructuredBuffer<DrawItem> g_Sm62DrawItemSRV[] : register(t0, space18);
+StructuredBuffer<HierarchyNode> g_Sm62HierarchyNodeSRV[] : register(t0, space19);
+StructuredBuffer<GroupDataLocation> g_Sm62GroupDataLocationSRV[] : register(t0, space20);
+StructuredBuffer<uint> g_Sm62UintSRV[] : register(t0, space21);
+StructuredBuffer<VisibleMeshletPayload> g_Sm62VisibleMeshletSRV[] : register(t0, space22);
+StructuredBuffer<QueueState> g_Sm62QueueStateSRV[] : register(t0, space23);
+StructuredBuffer<MaterialTextureBinding> g_Sm62MatTexBindingSRV[] : register(t0, space24);
+Texture2D<uint> g_Sm62Tex2DUint[] : register(t0, space25);
+StructuredBuffer<float4> g_Sm62Float4SRV[] : register(t0, space26);
+
+RWStructuredBuffer<QueueState> g_Sm62RWQueueState[] : register(u0, space30);
+RWByteAddressBuffer g_Sm62RWByteAddress[] : register(u0, space31);
+RWStructuredBuffer<VisibleMeshletPayload> g_Sm62RWVisibleMeshlet[] : register(u0, space32);
+RWStructuredBuffer<DispatchMeshCommand> g_Sm62RWDispatchMesh[] : register(u0, space33);
+RWTexture2D<float4> g_Sm62RWTex2DFloat4[] : register(u0, space34);
+RWTexture2D<float2> g_Sm62RWTex2DFloat2[] : register(u0, space35);
+
+SamplerState g_Sm62Samplers[] : register(s0, space40);
+
+Texture2D<float4> GetSm62MaterialTexture2D(uint descriptorIndex)
+{
+    return g_Sm62Tex2DFloat4[NonUniformResourceIndex(descriptorIndex)];
+}
+
+Texture2D<float> GetSm62Tex2DFloat(uint descriptorIndex)
+{
+    return g_Sm62Tex2DFloat[NonUniformResourceIndex(descriptorIndex)];
+}
+
+SamplerState GetSamplerDescriptor(uint descriptorIndex)
+{
+    return g_Sm62Samplers[descriptorIndex];
+}
+
+SamplerState GetNonUniformSamplerDescriptor(uint descriptorIndex)
+{
+    return g_Sm62Samplers[NonUniformResourceIndex(descriptorIndex)];
+}
+#else
 DescriptorHandle<T> GetBindlessResourceHandle<T : IOpaqueDescriptor>(uint bindlessIndex)
 {
     return DescriptorHandle<T>(uint2(GetBindlessResourceIndex(bindlessIndex), 0));
@@ -74,6 +123,7 @@ SamplerState GetNonUniformSamplerDescriptor(uint descriptorIndex)
 {
     return DescriptorHandle<SamplerState>(uint2(NonUniformResourceIndex(descriptorIndex), 0));
 }
+#endif
 
 // Mirrors C++ InstanceConstants in ConstantBuffers.h.
 struct InstanceConstant
@@ -135,6 +185,59 @@ struct LightData
     float4x4 shadowTextureMatrix;
 };
 
+#ifdef NYX_SM62_BINDLESS
+TextureCube<float3> GetIBLCubeMapSRV() { return g_Sm62TexCubeFloat3[GetBindlessResourceIndex(SRV_IBL_CUBE_MAP)]; }
+Texture2D<uint2> GetVBufferSRV() { return g_Sm62Tex2DUint2[GetBindlessResourceIndex(SRV_VBUFFER)]; }
+Texture2D<uint> GetVBufferR32SRV() { return g_Sm62Tex2DUint[GetBindlessResourceIndex(SRV_VBUFFER)]; }
+Texture2D<float2> GetGBufferASRV() { return g_Sm62Tex2DFloat2[GetBindlessResourceIndex(SRV_GBUFFER_A)]; }
+Texture2D<float4> GetGBufferBSRV() { return g_Sm62Tex2DFloat4[GetBindlessResourceIndex(SRV_GBUFFER_B)]; }
+Texture2D<float4> GetGBufferCSRV() { return g_Sm62Tex2DFloat4[GetBindlessResourceIndex(SRV_GBUFFER_C)]; }
+Texture2D<float2> GetGBufferLMSRV() { return g_Sm62Tex2DFloat2[GetBindlessResourceIndex(SRV_GBUFFER_LM)]; }
+Texture2D<float> GetSceneDepthSRV() { return g_Sm62Tex2DFloat[GetBindlessResourceIndex(SRV_SCENE_DEPTH)]; }
+Texture2D<float> GetPrevSceneHZBSRV() { return g_Sm62Tex2DFloat[GetBindlessResourceIndex(SRV_SCENE_HZB0 + 1 - g_CommonResources.FrameIndexMod2)]; }
+Texture2D<float> GetCurrentSceneHZBSRV() { return g_Sm62Tex2DFloat[GetBindlessResourceIndex(SRV_SCENE_HZB0 + g_CommonResources.FrameIndexMod2)]; }
+TextureCube<float3> GetIBLDiffuseLDSRV() { return g_Sm62TexCubeFloat3[GetBindlessResourceIndex(SRV_IBL_DIFFUSE_LD)]; }
+TextureCube<float3> GetIBLSpecularLDSRV() { return g_Sm62TexCubeFloat3[GetBindlessResourceIndex(SRV_IBL_SPECULAR_LD)]; }
+Texture2D<float4> GetIBLLutSRV() { return g_Sm62Tex2DFloat4[GetBindlessResourceIndex(SRV_IBL_LUT)]; }
+Texture2D<float> GetSSAOSRV() { return g_Sm62Tex2DFloat[GetBindlessResourceIndex(SRV_SSAO)]; }
+Texture2D<float> GetCsmAtlasSRV() { return g_Sm62Tex2DFloat[GetBindlessResourceIndex(SRV_CSM_ATLAS)]; }
+Texture2D<float4> GetVlmLayer0SRV() { return g_Sm62Tex2DFloat4[GetBindlessResourceIndex(SRV_VLM_LAYER0)]; }
+Texture2D<float4> GetVlmLayer1SRV() { return g_Sm62Tex2DFloat4[GetBindlessResourceIndex(SRV_VLM_LAYER1)]; }
+Texture2D<float4> GetVlmPhysPool0SRV() { return g_Sm62Tex2DFloat4[GetBindlessResourceIndex(SRV_VLM_PHYS_POOL0)]; }
+Texture2D<float4> GetVlmPhysPool1SRV() { return g_Sm62Tex2DFloat4[GetBindlessResourceIndex(SRV_VLM_PHYS_POOL1)]; }
+Texture2D<uint2> GetVlmPageTableSRV() { return g_Sm62Tex2DUint2[GetBindlessResourceIndex(SRV_VLM_PAGE_TABLE)]; }
+StructuredBuffer<float4> GetVlmInstanceLutSRV() { return g_Sm62Float4SRV[GetBindlessResourceIndex(SRV_VLM_INSTANCE_LUT)]; }
+Texture2D<float> GetVsmPhysicalPagePoolSRV() { return g_Sm62Tex2DFloat[GetBindlessResourceIndex(SRV_VSM_PHYSICAL_PAGE_POOL)]; }
+Texture2DArray<float> GetLightShadowArraySRV() { return g_Sm62Tex2DArrayFloat[GetBindlessResourceIndex(SRV_LIGHT_SHADOW_ARRAY)]; }
+ByteAddressBuffer GetLightGridSRV() { return g_Sm62ByteAddressSRV[GetBindlessResourceIndex(SRV_LIGHT_GRID)]; }
+StructuredBuffer<LightData> GetLightBufferSRV() { return g_Sm62LightDataSRV[GetBindlessResourceIndex(SRV_LIGHT_BUFFER)]; }
+StructuredBuffer<DrawItem> GetPotentialDrawItemBufferSRV() { return g_Sm62DrawItemSRV[GetBindlessResourceIndex(SRV_POTENTIAL_DRAW_ITEM_BUFFER)]; }
+StructuredBuffer<HierarchyNode> GetHierarchyNodesBufferSRV() { return g_Sm62HierarchyNodeSRV[GetBindlessResourceIndex(SRV_HIERARCHY_NODES_BUFFER)]; }
+ByteAddressBuffer GetGeometryChunksBufferSRV(uint chunkOffset) { return g_Sm62ByteAddressSRV[NonUniformResourceIndex(chunkOffset)]; }
+StructuredBuffer<GroupDataLocation> GetGroupDataLocationBufferSRV() { return g_Sm62GroupDataLocationSRV[GetBindlessResourceIndex(SRV_GROUP_DATA_LOCATION_BUFFER)]; }
+StructuredBuffer<uint> GetGroupNodeIndicesBufferSRV() { return g_Sm62UintSRV[GetBindlessResourceIndex(SRV_GROUP_NODE_INDICES_BUFFER)]; }
+StructuredBuffer<VisibleMeshletPayload> GetVisibleMeshletBufferSRV() { return g_Sm62VisibleMeshletSRV[GetBindlessResourceIndex(SRV_VISIBLE_MESHLET_BUFFER)]; }
+VisibleMeshletPayload GetVisibleMeshletPayload(uint index) { return GetVisibleMeshletBufferSRV()[index]; }
+StructuredBuffer<QueueState> GetTaskQueueStateBufferSRV() { return g_Sm62QueueStateSRV[GetBindlessResourceIndex(SRV_TASK_QUEUE_STATE_BUFFER)]; }
+ByteAddressBuffer GetInstanceConstantBufferSRV() { return g_Sm62ByteAddressSRV[GetBindlessResourceIndex(SRV_INSTANCE_CONSTANTS_BUFFER)]; }
+ByteAddressBuffer GetMeshConstantBufferSRV() { return g_Sm62ByteAddressSRV[GetBindlessResourceIndex(SRV_MESH_CONSTANTS_BUFFER)]; }
+ByteAddressBuffer GetMaterialConstantBufferSRV() { return g_Sm62ByteAddressSRV[GetBindlessResourceIndex(SRV_MATERIAL_CONSTANTS_BUFFER)]; }
+StructuredBuffer<MaterialTextureBinding> GetMaterialTextureBindingBufferSRV() { return g_Sm62MatTexBindingSRV[GetBindlessResourceIndex(SRV_MATERIAL_TEXTURE_BINDINGS_BUFFER)]; }
+ByteAddressBuffer GetJointBufferSRV() { return g_Sm62ByteAddressSRV[GetBindlessResourceIndex(SRV_JOINTS_BUFFER)]; }
+RWStructuredBuffer<QueueState> GetTaskQueueStateBufferUAV() { return g_Sm62RWQueueState[GetBindlessResourceIndex(UAV_TASK_QUEUE_STATE_BUFFER)]; }
+RWByteAddressBuffer GetTaskQueueBufferUAV() { return g_Sm62RWByteAddress[GetBindlessResourceIndex(UAV_TASK_QUEUE_BUFFER)]; }
+RWStructuredBuffer<VisibleMeshletPayload> GetVisibleMeshletBufferUAV() { return g_Sm62RWVisibleMeshlet[GetBindlessResourceIndex(UAV_VISIBLE_MESHLET_BUFFER)]; }
+RWStructuredBuffer<DispatchMeshCommand> GetDispatchMeshBufferUAV() { return g_Sm62RWDispatchMesh[GetBindlessResourceIndex(UAV_INDIRECT_DISPATCH_MESHES_BASE)]; }
+RWByteAddressBuffer GetLightGridUAV() { return g_Sm62RWByteAddress[GetBindlessResourceIndex(UAV_LIGHT_GRID)]; }
+RWByteAddressBuffer GetLightGridBitMaskUAV() { return g_Sm62RWByteAddress[GetBindlessResourceIndex(UAV_LIGHT_GRID_MASK)]; }
+RWTexture2D<float4> GetSceneColorUAV() { return g_Sm62RWTex2DFloat4[GetBindlessResourceIndex(UAV_SCENE_COLOR)]; }
+RWTexture2D<float2> GetGBufferAUAV() { return g_Sm62RWTex2DFloat2[GetBindlessResourceIndex(UAV_GBUFFER_A)]; }
+RWTexture2D<float4> GetGBufferBUAV() { return g_Sm62RWTex2DFloat4[GetBindlessResourceIndex(UAV_GBUFFER_B)]; }
+RWTexture2D<float4> GetGBufferCUAV() { return g_Sm62RWTex2DFloat4[GetBindlessResourceIndex(UAV_GBUFFER_C)]; }
+RWTexture2D<float2> GetGBufferLMUAV() { return g_Sm62RWTex2DFloat2[GetBindlessResourceIndex(UAV_GBUFFER_LM)]; }
+RWByteAddressBuffer GetSwVtFeedbackUAV() { return g_Sm62RWByteAddress[GetBindlessResourceIndex(UAV_SW_VT_FEEDBACK)]; }
+RWByteAddressBuffer GetGeometryStreamingRequestMaskBufferUAV() { return g_Sm62RWByteAddress[GetBindlessResourceIndex(UAV_GEOMETRY_STREAMING_REQUEST_MASK_BUFFER)]; }
+#else
 TextureCube<float3> GetIBLCubeMapSRV()
 {
     return GetBindlessResourceHandle<TextureCube<float3>>(SRV_IBL_CUBE_MAP);
@@ -158,6 +261,11 @@ Texture2D<float4> GetGBufferBSRV()
 Texture2D<float4> GetGBufferCSRV()
 {
     return GetBindlessResourceHandle<Texture2D<float4>>(SRV_GBUFFER_C);
+}
+
+Texture2D<float2> GetGBufferLMSRV()
+{
+    return GetBindlessResourceHandle<Texture2D<float2>>(SRV_GBUFFER_LM);
 }
 
 Texture2D<float> GetSceneDepthSRV()
@@ -195,6 +303,41 @@ Texture2D<float4> GetIBLLutSRV()
 Texture2D<float> GetSSAOSRV()
 {
     return GetBindlessResourceHandle<Texture2D<float>>(SRV_SSAO);
+}
+
+Texture2D<float> GetCsmAtlasSRV()
+{
+    return GetBindlessResourceHandle<Texture2D<float>>(SRV_CSM_ATLAS);
+}
+
+Texture2D<float4> GetVlmLayer0SRV()
+{
+    return GetBindlessResourceHandle<Texture2D<float4>>(SRV_VLM_LAYER0);
+}
+
+Texture2D<float4> GetVlmLayer1SRV()
+{
+    return GetBindlessResourceHandle<Texture2D<float4>>(SRV_VLM_LAYER1);
+}
+
+Texture2D<float4> GetVlmPhysPool0SRV()
+{
+    return GetBindlessResourceHandle<Texture2D<float4>>(SRV_VLM_PHYS_POOL0);
+}
+
+Texture2D<float4> GetVlmPhysPool1SRV()
+{
+    return GetBindlessResourceHandle<Texture2D<float4>>(SRV_VLM_PHYS_POOL1);
+}
+
+Texture2D<uint2> GetVlmPageTableSRV()
+{
+    return GetBindlessResourceHandle<Texture2D<uint2>>(SRV_VLM_PAGE_TABLE);
+}
+
+StructuredBuffer<float4> GetVlmInstanceLutSRV()
+{
+    return GetBindlessResourceHandle<StructuredBuffer<float4>>(SRV_VLM_INSTANCE_LUT);
 }
 
 Texture2D<float> GetVsmPhysicalPagePoolSRV()
@@ -332,6 +475,16 @@ RWTexture2D<float4> GetGBufferCUAV()
     return GetBindlessResourceHandle<RWTexture2D<float4>>(UAV_GBUFFER_C);
 }
 
+RWTexture2D<float2> GetGBufferLMUAV()
+{
+    return GetBindlessResourceHandle<RWTexture2D<float2>>(UAV_GBUFFER_LM);
+}
+
+RWByteAddressBuffer GetSwVtFeedbackUAV()
+{
+    return GetBindlessResourceHandle<RWByteAddressBuffer>(UAV_SW_VT_FEEDBACK);
+}
+
 RWTexture2D<uint64_t> GetVBufferUAV()
 {
     return GetBindlessResourceHandle<RWTexture2D<uint64_t>>(UAV_VBUFFER);
@@ -341,6 +494,7 @@ RWByteAddressBuffer GetGeometryStreamingRequestMaskBufferUAV()
 {
     return GetBindlessResourceHandle<RWByteAddressBuffer>(UAV_GEOMETRY_STREAMING_REQUEST_MASK_BUFFER);
 }
+#endif
 
 void RequestGeometryGroup(uint groupID, uint source)
 {
@@ -490,8 +644,12 @@ float4 SampleVirtualTextureGrad(
         {
             const uint minMipSamplerIdx =
                 (binding.Flags >> MATERIAL_BINDING_MINMIP_SAMPLER_SHIFT) & MATERIAL_BINDING_MINMIP_SAMPLER_MASK;
+#ifdef NYX_SM62_BINDLESS
+            Texture2D<float> minMipTex = GetSm62Tex2DFloat(binding.MinMipDescriptorIndex);
+#else
             Texture2D<float> minMipTex =
                 GetNonUniformResourceDescriptorHandle<Texture2D<float>>(binding.MinMipDescriptorIndex);
+#endif
             SamplerState minMipSamp = GetNonUniformSamplerDescriptor(minMipSamplerIdx);
             minLodClamp = min(round(minMipTex.SampleGrad(minMipSamp, uv, uvDx, uvDy) * 255.0f), minLodClamp);
         }
@@ -524,6 +682,17 @@ float4 SampleMaterialBindingWithResidency(
     float2 transformedUv = ApplyMaterialUvTransform(binding, uv);
     const float2 uvDx = ddx(transformedUv) * gradientScale;
     const float2 uvDy = ddy(transformedUv) * gradientScale;
+#ifdef NYX_SM62_BINDLESS
+    Texture2D<float4> tex = GetSm62MaterialTexture2D(binding.TextureDescriptorIndex);
+    SamplerState samp = GetNonUniformSamplerDescriptor(binding.SamplerDescriptorIndex);
+    if ((binding.Flags & MATERIAL_BINDING_FLAG_VIRTUAL_TEXTURE) != 0u)
+    {
+        float unusedMinLodClamp = 0.0f;
+        return SampleVirtualTextureGrad(
+            binding, tex, samp, transformedUv, uvDx, uvDy, unusedMinLodClamp, outClampedToCoarserMip);
+    }
+    return tex.SampleGrad(samp, transformedUv, uvDx, uvDy);
+#else
     Texture2D<float4> tex = GetNonUniformResourceDescriptorHandle<Texture2D<float4>>(binding.TextureDescriptorIndex);
     SamplerState samp = GetNonUniformSamplerDescriptor(binding.SamplerDescriptorIndex);
 
@@ -541,6 +710,7 @@ float4 SampleMaterialBindingWithResidency(
     }
 
     return tex.SampleGrad(samp, transformedUv, uvDx, uvDy);
+#endif
 }
 
 float4 SampleMaterialBinding(

@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright (c) Microsoft. All rights reserved.
 // This code is licensed under the MIT License (MIT).
 // THIS CODE IS PROVIDED *AS IS* WITHOUT WARRANTY OF
@@ -16,11 +16,15 @@
 
 #include "TextureConvert.h"
 #include "Utility.h"
+#include "ProgressReporter.h"
 #include "NyxVtContainer.h"
 #include <d3d11.h>
 #include "DirectXTex.h"
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <fstream>
 #include <sys/stat.h>
@@ -75,38 +79,413 @@ namespace
         return count;
     }
 
-    HRESULT CompressTexture(const ScratchImage& source, DXGI_FORMAT format, ScratchImage& result)
+    enum class BcEncodeBackend : uint8_t
     {
-        if (format == DXGI_FORMAT_BC7_UNORM || format == DXGI_FORMAT_BC7_UNORM_SRGB ||
-            format == DXGI_FORMAT_BC6H_UF16 || format == DXGI_FORMAT_BC6H_SF16)
+        Cpu = 0,
+        Gpu = 1,
+        FastRepack = 2
+    };
+
+    const char* BcEncodeBackendName(BcEncodeBackend backend)
+    {
+        switch (backend)
         {
-            struct GpuEncoder
+        case BcEncodeBackend::Gpu:        return "GPU";
+        case BcEncodeBackend::FastRepack: return "Repack";
+        default:                          return "CPU";
+        }
+    }
+
+    const char* BcEncoderModeName(TextureBcEncoderMode mode)
+    {
+        switch (mode)
+        {
+        case TextureBcEncoderMode::GpuOnly: return "gpu";
+        case TextureBcEncoderMode::CpuOnly: return "cpu";
+        default:                            return "auto";
+        }
+    }
+
+    const char* BcQualityName(TextureBcQuality q)
+    {
+        switch (q)
+        {
+        case TextureBcQuality::Fast:    return "fast";
+        case TextureBcQuality::High:    return "high";
+        default:                        return "default";
+        }
+    }
+
+    std::mutex g_CompressPolicyMutex;
+    TextureCompressPolicy g_CompressPolicy;
+
+    bool IsBc6hOrBc7Format(DXGI_FORMAT format)
+    {
+        return format == DXGI_FORMAT_BC7_UNORM || format == DXGI_FORMAT_BC7_UNORM_SRGB ||
+            format == DXGI_FORMAT_BC6H_UF16 || format == DXGI_FORMAT_BC6H_SF16;
+    }
+
+    bool IsBc7Format(DXGI_FORMAT format)
+    {
+        return format == DXGI_FORMAT_BC7_UNORM || format == DXGI_FORMAT_BC7_UNORM_SRGB;
+    }
+
+    TEX_COMPRESS_FLAGS BuildGpuCompressFlags(DXGI_FORMAT format, TextureBcQuality quality)
+    {
+        uint32_t flags = TEX_COMPRESS_DEFAULT;
+        if (IsBc7Format(format) && quality == TextureBcQuality::Fast)
+            flags |= TEX_COMPRESS_BC7_QUICK;
+        return static_cast<TEX_COMPRESS_FLAGS>(flags);
+    }
+
+    TEX_COMPRESS_FLAGS BuildCpuCompressFlags(DXGI_FORMAT format, TextureBcQuality quality)
+    {
+        uint32_t flags = TEX_COMPRESS_PARALLEL;
+        if (IsBc7Format(format) && quality == TextureBcQuality::Fast)
+            flags |= TEX_COMPRESS_BC7_QUICK;
+        return static_cast<TEX_COMPRESS_FLAGS>(flags);
+    }
+
+    size_t GetBytesPerPixel(DXGI_FORMAT format)
+    {
+        return BitsPerPixel(format) / 8u;
+    }
+
+    struct GpuBcEncoderState
+    {
+        std::mutex Mutex;
+        Microsoft::WRL::ComPtr<ID3D11Device> Device;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> Context;
+        uint32_t ActiveTileChunkDim = 512u;
+        uint32_t FailureCount = 0u;
+        bool InitAttempted = false;
+        bool CircuitBroken = false;
+        bool LoggedGpuUnavailable = false;
+        bool LoggedCircuitBreak = false;
+
+        void EnsureInitialized(uint32_t requestedChunkDim, Utility::ProgressReporter* progress)
+        {
+            const uint32_t clampedChunk = std::clamp((requestedChunkDim + 3u) & ~3u, 128u, 1024u);
+            if (FailureCount == 0u)
+                ActiveTileChunkDim = clampedChunk;
+
+            if (CircuitBroken || Device)
+                return;
+
+            InitAttempted = true;
+            const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0 };
+            const HRESULT hr = D3D11CreateDevice(
+                nullptr,
+                D3D_DRIVER_TYPE_HARDWARE,
+                nullptr,
+                0,
+                levels,
+                _countof(levels),
+                D3D11_SDK_VERSION,
+                Device.GetAddressOf(),
+                nullptr,
+                Context.GetAddressOf());
+            if (FAILED(hr) || !Device || !Context)
             {
-                Microsoft::WRL::ComPtr<ID3D11Device> Device;
-                std::mutex Mutex;
-                GpuEncoder()
+                Device.Reset();
+                Context.Reset();
+                CircuitBroken = true;
+                if (!LoggedGpuUnavailable)
                 {
-                    const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0 };
-                    const HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-                        levels, _countof(levels), D3D11_SDK_VERSION, Device.GetAddressOf(), nullptr, nullptr);
-                    Utility::Print(SUCCEEDED(hr) ? "Using GPU BC6H/BC7 texture compression.\n" :
-                        "GPU texture encoder unavailable; using CPU compression.\n");
+                    LoggedGpuUnavailable = true;
+                    char msg[160];
+                    std::snprintf(msg, sizeof(msg),
+                        "[TextureConvert] GPU BC6H/BC7 encoder unavailable (hr=0x%08X); using parallel CPU.",
+                        static_cast<unsigned>(hr));
+                    if (progress != nullptr)
+                        progress->LogMessage(msg);
+                    else
+                        Utility::Printf("%s\n", msg);
                 }
-            };
-            static GpuEncoder encoder;
-            // DirectXTex uses the device's immediate context, which must not be shared concurrently.
-            std::lock_guard<std::mutex> lock(encoder.Mutex);
-            if (encoder.Device)
-            {
-                const HRESULT hr = Compress(encoder.Device.Get(), source.GetImages(), source.GetImageCount(),
-                    source.GetMetadata(), format, TEX_COMPRESS_DEFAULT, TEX_ALPHA_WEIGHT_DEFAULT, result);
-                if (SUCCEEDED(hr))
-                    return hr;
-                Utility::Printf("GPU texture compression failed (%08X); falling back to CPU.\n", hr);
             }
         }
+    };
+
+    GpuBcEncoderState g_GpuBcEncoder;
+
+    HRESULT CompressImageGpuChunked(
+        const ScratchImage& source,
+        DXGI_FORMAT format,
+        TextureBcQuality quality,
+        uint32_t chunkDim,
+        const char* texLabel,
+        const std::function<void(uint32_t tileDone, uint32_t tileTotal)>& onTileProgress,
+        ScratchImage& result)
+    {
+        if (!g_GpuBcEncoder.Device || !g_GpuBcEncoder.Context)
+            return E_FAIL;
+
+        const TexMetadata& meta = source.GetMetadata();
+        const TEX_COMPRESS_FLAGS gpuFlags = BuildGpuCompressFlags(format, quality);
+
+        if (meta.width <= chunkDim && meta.height <= chunkDim)
+        {
+            const HRESULT hr = Compress(
+                g_GpuBcEncoder.Device.Get(),
+                source.GetImages(),
+                source.GetImageCount(),
+                meta,
+                format,
+                gpuFlags,
+                TEX_ALPHA_WEIGHT_DEFAULT,
+                result);
+            g_GpuBcEncoder.Context->Flush();
+            return hr;
+        }
+
+        HRESULT hr = result.Initialize2D(format, meta.width, meta.height, 1, meta.mipLevels);
+        if (FAILED(hr))
+            return hr;
+
+        uint32_t totalTiles = 0u;
+        for (size_t m = 0; m < meta.mipLevels; ++m)
+        {
+            const Image* img = source.GetImage(m, 0, 0);
+            if (img == nullptr)
+                return E_FAIL;
+            if (img->width <= chunkDim && img->height <= chunkDim)
+            {
+                ++totalTiles;
+                break; // Tail mip chain compressed in one call
+            }
+            const uint32_t txCount = static_cast<uint32_t>((img->width + chunkDim - 1u) / chunkDim);
+            const uint32_t tyCount = static_cast<uint32_t>((img->height + chunkDim - 1u) / chunkDim);
+            totalTiles += txCount * tyCount;
+        }
+
+        uint32_t doneTiles = 0u;
+        const size_t pixelBytes = std::max<size_t>(1u, GetBytesPerPixel(meta.format));
+
+        for (size_t m = 0; m < meta.mipLevels; ++m)
+        {
+            const Image* srcImg = source.GetImage(m, 0, 0);
+            const Image* dstImg = result.GetImage(m, 0, 0);
+            if (srcImg == nullptr || dstImg == nullptr)
+                return E_FAIL;
+
+            if (srcImg->width <= chunkDim && srcImg->height <= chunkDim)
+            {
+                TexMetadata tailMeta = meta;
+                tailMeta.width = srcImg->width;
+                tailMeta.height = srcImg->height;
+                tailMeta.mipLevels = meta.mipLevels - m;
+
+                ScratchImage tailCompressed;
+                hr = Compress(
+                    g_GpuBcEncoder.Device.Get(),
+                    source.GetImages() + m,
+                    tailMeta.mipLevels,
+                    tailMeta,
+                    format,
+                    gpuFlags,
+                    TEX_ALPHA_WEIGHT_DEFAULT,
+                    tailCompressed);
+                g_GpuBcEncoder.Context->Flush();
+                if (FAILED(hr))
+                    return hr;
+
+                for (size_t tm = 0; tm < tailMeta.mipLevels; ++tm)
+                {
+                    const Image* srcTail = tailCompressed.GetImage(tm, 0, 0);
+                    const Image* dstTail = result.GetImage(m + tm, 0, 0);
+                    if (srcTail == nullptr || dstTail == nullptr)
+                        return E_FAIL;
+                    const size_t copyRows = std::min(srcTail->slicePitch / srcTail->rowPitch,
+                        dstTail->slicePitch / dstTail->rowPitch);
+                    const size_t copyBytes = std::min(srcTail->rowPitch, dstTail->rowPitch);
+                    for (size_t r = 0; r < copyRows; ++r)
+                    {
+                        std::memcpy(
+                            dstTail->pixels + r * dstTail->rowPitch,
+                            srcTail->pixels + r * srcTail->rowPitch,
+                            copyBytes);
+                    }
+                }
+                ++doneTiles;
+                if (onTileProgress)
+                    onTileProgress(doneTiles, totalTiles);
+                break;
+            }
+
+            const size_t blockStrideBytes = 16u; // BC6H / BC7 are always 16 bytes per 4x4 block.
+            for (size_t ty = 0; ty < srcImg->height; ty += chunkDim)
+            {
+                const size_t tileH = std::min<size_t>(chunkDim, srcImg->height - ty);
+                const size_t paddedH = (tileH + 3u) & ~size_t(3u);
+
+                for (size_t tx = 0; tx < srcImg->width; tx += chunkDim)
+                {
+                    const size_t tileW = std::min<size_t>(chunkDim, srcImg->width - tx);
+                    const size_t paddedW = (tileW + 3u) & ~size_t(3u);
+
+                    ScratchImage tileSrc;
+                    hr = tileSrc.Initialize2D(srcImg->format, paddedW, paddedH, 1, 1);
+                    if (FAILED(hr))
+                        return hr;
+
+                    const Image* tileImg = tileSrc.GetImage(0, 0, 0);
+                    if (tileImg == nullptr)
+                        return E_FAIL;
+
+                    for (size_t y = 0; y < paddedH; ++y)
+                    {
+                        const size_t srcY = ty + std::min(y, tileH - 1u);
+                        const uint8_t* srcRow = srcImg->pixels + srcY * srcImg->rowPitch + tx * pixelBytes;
+                        uint8_t* dstRow = tileImg->pixels + y * tileImg->rowPitch;
+                        std::memcpy(dstRow, srcRow, tileW * pixelBytes);
+                        if (paddedW > tileW)
+                        {
+                            const uint8_t* edgePx = srcRow + (tileW - 1u) * pixelBytes;
+                            for (size_t x = tileW; x < paddedW; ++x)
+                                std::memcpy(dstRow + x * pixelBytes, edgePx, pixelBytes);
+                        }
+                    }
+
+                    ScratchImage tileCompressed;
+                    hr = Compress(
+                        g_GpuBcEncoder.Device.Get(),
+                        tileSrc.GetImages(),
+                        tileSrc.GetImageCount(),
+                        tileSrc.GetMetadata(),
+                        format,
+                        gpuFlags,
+                        TEX_ALPHA_WEIGHT_DEFAULT,
+                        tileCompressed);
+                    g_GpuBcEncoder.Context->Flush();
+                    if (FAILED(hr))
+                        return hr;
+
+                    const Image* bcTile = tileCompressed.GetImage(0, 0, 0);
+                    if (bcTile == nullptr)
+                        return E_FAIL;
+
+                    const size_t blockOffsetX = tx / 4u;
+                    const size_t blockOffsetY = ty / 4u;
+                    const size_t tileBlockRows = paddedH / 4u;
+                    const size_t tileBlockCols = paddedW / 4u;
+                    const size_t copyRowBytes = std::min(bcTile->rowPitch, tileBlockCols * blockStrideBytes);
+
+                    for (size_t by = 0; by < tileBlockRows; ++by)
+                    {
+                        uint8_t* dstRow = dstImg->pixels + (blockOffsetY + by) * dstImg->rowPitch +
+                            blockOffsetX * blockStrideBytes;
+                        const uint8_t* srcBlockRow = bcTile->pixels + by * bcTile->rowPitch;
+                        std::memcpy(dstRow, srcBlockRow, copyRowBytes);
+                    }
+
+                    ++doneTiles;
+                    if (onTileProgress)
+                        onTileProgress(doneTiles, totalTiles);
+                }
+            }
+        }
+
+        (void)texLabel;
+        return S_OK;
+    }
+
+    HRESULT CompressTexture(
+        const ScratchImage& source,
+        DXGI_FORMAT format,
+        ScratchImage& result,
+        const char* texLabel = nullptr,
+        Utility::ProgressReporter* progress = nullptr,
+        BcEncodeBackend* outBackend = nullptr,
+        const std::function<void(uint32_t tileDone, uint32_t tileTotal)>& onTileProgress = nullptr)
+    {
+        const TextureCompressPolicy policy = GetTextureCompressPolicy();
+
+        if (IsBc6hOrBc7Format(format) && policy.EncoderMode != TextureBcEncoderMode::CpuOnly)
+        {
+            std::lock_guard<std::mutex> lock(g_GpuBcEncoder.Mutex);
+            g_GpuBcEncoder.EnsureInitialized(policy.GpuTileChunkDim, progress);
+
+            if (!g_GpuBcEncoder.CircuitBroken && g_GpuBcEncoder.Device && g_GpuBcEncoder.Context)
+            {
+                const HRESULT hr = CompressImageGpuChunked(
+                    source,
+                    format,
+                    policy.Quality,
+                    g_GpuBcEncoder.ActiveTileChunkDim,
+                    texLabel,
+                    onTileProgress,
+                    result);
+                if (SUCCEEDED(hr))
+                {
+                    if (outBackend != nullptr)
+                        *outBackend = BcEncodeBackend::Gpu;
+                    return hr;
+                }
+
+                const HRESULT reason = g_GpuBcEncoder.Device
+                    ? g_GpuBcEncoder.Device->GetDeviceRemovedReason()
+                    : hr;
+                const TexMetadata& meta = source.GetMetadata();
+
+                char errMsg[320];
+                std::snprintf(
+                    errMsg,
+                    sizeof(errMsg),
+                    "[TextureConvert] GPU BC failed (hr=0x%08X, reason=0x%08X) on %s (%zux%zu, chunk=%u); falling back to parallel CPU.",
+                    static_cast<unsigned>(hr),
+                    static_cast<unsigned>(reason),
+                    (texLabel != nullptr && texLabel[0] != '\0') ? texLabel : "<texture>",
+                    meta.width,
+                    meta.height,
+                    g_GpuBcEncoder.ActiveTileChunkDim);
+                if (progress != nullptr)
+                    progress->LogMessage(errMsg);
+                else
+                    Utility::Printf("%s\n", errMsg);
+
+                if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || FAILED(reason))
+                {
+                    g_GpuBcEncoder.Context.Reset();
+                    g_GpuBcEncoder.Device.Reset();
+                    ++g_GpuBcEncoder.FailureCount;
+
+                    if (g_GpuBcEncoder.FailureCount == 1u && g_GpuBcEncoder.ActiveTileChunkDim > 256u)
+                    {
+                        g_GpuBcEncoder.ActiveTileChunkDim = 256u;
+                        char retryMsg[192];
+                        std::snprintf(
+                            retryMsg,
+                            sizeof(retryMsg),
+                            "[TextureConvert] Halving GPU tile chunk to %ux%u and resetting D3D11 encoder for 1 retry.",
+                            g_GpuBcEncoder.ActiveTileChunkDim,
+                            g_GpuBcEncoder.ActiveTileChunkDim);
+                        if (progress != nullptr)
+                            progress->LogMessage(retryMsg);
+                        else
+                            Utility::Printf("%s\n", retryMsg);
+                    }
+                    else
+                    {
+                        g_GpuBcEncoder.CircuitBroken = true;
+                        if (!g_GpuBcEncoder.LoggedCircuitBreak)
+                        {
+                            g_GpuBcEncoder.LoggedCircuitBreak = true;
+                            const char* cbMsg = "[TextureConvert] GPU BC circuit breaker tripped; remaining textures will use parallel CPU.";
+                            if (progress != nullptr)
+                                progress->LogMessage(cbMsg);
+                            else
+                                Utility::Printf("%s\n", cbMsg);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (outBackend != nullptr)
+            *outBackend = BcEncodeBackend::Cpu;
+        const TEX_COMPRESS_FLAGS cpuFlags = BuildCpuCompressFlags(format, policy.Quality);
         return Compress(source.GetImages(), source.GetImageCount(), source.GetMetadata(),
-            format, TEX_COMPRESS_DEFAULT, 0.5f, result);
+            format, cpuFlags, TEX_THRESHOLD_DEFAULT, result);
     }
 }
 
@@ -492,6 +871,7 @@ namespace
         uint32_t Width = 0;
         uint32_t Height = 0;
         DXGI_FORMAT Format = DXGI_FORMAT_UNKNOWN;
+        BcEncodeBackend UsedBackend = BcEncodeBackend::Cpu;
         std::vector<ScratchImage> OwnedImages;
         std::vector<Graphics::NyxVtMipSliceInput> MipSlices;
     };
@@ -499,7 +879,12 @@ namespace
     bool BuildVtMipChainFromSource(
         const std::wstring& filePath,
         uint32_t flags,
-        BuiltVtTexture& outTexture)
+        BuiltVtTexture& outTexture,
+        Utility::ProgressReporter* progress = nullptr,
+        double doneWeightBefore = 0.0,
+        double itemWeight = 1.0,
+        size_t activeIndex = 0u,
+        size_t activeTotal = 0u)
     {
         outTexture = {};
 
@@ -584,6 +969,7 @@ namespace
             outTexture.Width = static_cast<uint32_t>(info.width);
             outTexture.Height = static_cast<uint32_t>(info.height);
             outTexture.Format = targetBcFormat;
+            outTexture.UsedBackend = BcEncodeBackend::FastRepack;
             outTexture.OwnedImages.push_back(std::move(*image));
             const ScratchImage& stored = outTexture.OwnedImages.back();
             outTexture.MipSlices.resize(fullMipCount);
@@ -696,10 +1082,40 @@ namespace
         outTexture.Format = targetBcFormat;
         outTexture.MipSlices.resize(fullMipCount);
 
+        const std::string baseUtf8 = Utility::WideStringToUTF8(Utility::RemoveBasePath(filePath));
+        const char* bcName = isHdr ? "BC6H" : "BC7";
+        auto tileCallback = [&](uint32_t tileDone, uint32_t tileTotal)
+        {
+            if (progress == nullptr || tileTotal == 0u)
+                return;
+            const double frac = static_cast<double>(tileDone) / static_cast<double>(tileTotal);
+            char detail[256];
+            std::snprintf(
+                detail,
+                sizeof(detail),
+                "tex %zu/%zu | %s (%ux%u %s tile %u/%u)",
+                activeIndex + 1u,
+                std::max<size_t>(1u, activeTotal),
+                baseUtf8.c_str(),
+                outTexture.Width,
+                outTexture.Height,
+                bcName,
+                tileDone,
+                tileTotal);
+            progress->Update(doneWeightBefore + itemWeight * frac, detail);
+        };
+
         if ((info.width % 4u) == 0u && (info.height % 4u) == 0u)
         {
             ScratchImage compressed;
-            hr = CompressTexture(*image, targetBcFormat, compressed);
+            hr = CompressTexture(
+                *image,
+                targetBcFormat,
+                compressed,
+                baseUtf8.c_str(),
+                progress,
+                &outTexture.UsedBackend,
+                tileCallback);
             if (FAILED(hr))
             {
                 Utility::Printf("Failed compressing \"%ws\" to %s (%08X).\n",
@@ -759,7 +1175,14 @@ namespace
                 }
             }
 
-            hr = CompressTexture(singleMip, targetBcFormat, outTexture.OwnedImages[mip]);
+            hr = CompressTexture(
+                singleMip,
+                targetBcFormat,
+                outTexture.OwnedImages[mip],
+                baseUtf8.c_str(),
+                progress,
+                &outTexture.UsedBackend,
+                nullptr);
             if (FAILED(hr))
             {
                 Utility::Printf("Failed compressing unaligned mip %zu of \"%ws\" to %s (%08X).\n",
@@ -941,8 +1364,28 @@ namespace
             }
         }
 
-        Utility::Printf("Building .nyxvt cache \"%ws\" (%zu texture slots)...\n",
-            Utility::RemoveBasePath(nyxvtFile).c_str(), textureCount);
+        const TextureCompressPolicy policy = GetTextureCompressPolicy();
+        size_t activeExistingTotal = 0u;
+        double totalWorkWeight = 0.0;
+        std::vector<double> itemWeights(textureCount, 0.0);
+        for (size_t i = 0; i < textureCount; ++i)
+        {
+            if (activeMask[i] && sourceStamps[i].Exists)
+            {
+                ++activeExistingTotal;
+                itemWeights[i] = static_cast<double>(std::max<uint64_t>(4096ull, sourceStamps[i].FileSize));
+                totalWorkWeight += itemWeights[i];
+            }
+        }
+
+        Utility::Printf(
+            "Building .nyxvt cache \"%ws\" (%zu active/%zu slots, encoder=%s, quality=%s, gpuChunk=%u)...\n",
+            Utility::RemoveBasePath(nyxvtFile).c_str(),
+            activeExistingTotal,
+            textureCount,
+            BcEncoderModeName(policy.EncoderMode),
+            BcQualityName(policy.Quality),
+            policy.GpuTileChunkDim);
 
         Graphics::NyxVtStreamWriter writer;
         std::string writeError;
@@ -952,7 +1395,18 @@ namespace
             return false;
         }
 
+        const auto buildStart = std::chrono::steady_clock::now();
+        Utility::ProgressReporter progress("[cook-vt]", std::max(1.0, totalWorkWeight), 2.0, 0.08);
+
         size_t activeBuilt = 0;
+        size_t activeAttempted = 0;
+        size_t gpuEncodedCount = 0;
+        size_t cpuEncodedCount = 0;
+        size_t repackCount = 0;
+        size_t skippedCount = 0;
+        uint64_t totalPixels = 0;
+        double doneWeight = 0.0;
+
         for (size_t i = 0; i < textureCount; ++i)
         {
             Graphics::NyxVtTextureInput input;
@@ -966,7 +1420,15 @@ namespace
             bool encoded = false;
             if (activeMask[i] && sourceStamps[i].Exists)
             {
-                if (BuildVtMipChainFromSource(resolvedPaths[i], textureFlags[i], built))
+                if (BuildVtMipChainFromSource(
+                        resolvedPaths[i],
+                        textureFlags[i],
+                        built,
+                        &progress,
+                        doneWeight,
+                        itemWeights[i],
+                        activeAttempted,
+                        activeExistingTotal))
                 {
                     input.Width = built.Width;
                     input.Height = built.Height;
@@ -974,9 +1436,48 @@ namespace
                     input.Mips = built.MipSlices;
                     encoded = true;
                     ++activeBuilt;
-                    if (activeBuilt % 50 == 0)
-                        Utility::Printf("  Encoded %zu textures into .nyxvt...\n", activeBuilt);
+                    totalPixels += static_cast<uint64_t>(built.Width) * static_cast<uint64_t>(built.Height);
+                    if (built.UsedBackend == BcEncodeBackend::Gpu)
+                        ++gpuEncodedCount;
+                    else if (built.UsedBackend == BcEncodeBackend::FastRepack)
+                        ++repackCount;
+                    else
+                        ++cpuEncodedCount;
                 }
+                else
+                {
+                    ++skippedCount;
+                }
+
+                ++activeAttempted;
+                doneWeight += itemWeights[i];
+
+                const std::string texBase = Utility::WideStringToUTF8(Utility::RemoveBasePath(resolvedPaths[i]));
+                char detail[256];
+                if (encoded)
+                {
+                    std::snprintf(
+                        detail,
+                        sizeof(detail),
+                        "%zu/%zu | %s | %s (%ux%u)",
+                        activeAttempted,
+                        std::max<size_t>(1u, activeExistingTotal),
+                        BcEncodeBackendName(built.UsedBackend),
+                        texBase.c_str(),
+                        built.Width,
+                        built.Height);
+                }
+                else
+                {
+                    std::snprintf(
+                        detail,
+                        sizeof(detail),
+                        "%zu/%zu | SKIP %s",
+                        activeAttempted,
+                        std::max<size_t>(1u, activeExistingTotal),
+                        texBase.c_str());
+                }
+                progress.Update(doneWeight, detail, activeAttempted == activeExistingTotal);
             }
 
             if (activeMask[i] && !encoded)
@@ -984,7 +1485,7 @@ namespace
 
             if (!writer.SetTexture(static_cast<uint32_t>(i), input, &writeError))
             {
-                Utility::Printf("Failed writing texture %zu into .nyxvt: %s\n", i, writeError.c_str());
+                progress.LogMessage(std::string("Failed writing texture into .nyxvt: ") + writeError);
                 writer.Abort();
                 return false;
             }
@@ -992,14 +1493,40 @@ namespace
 
         if (!writer.Finalize(&writeError))
         {
-            Utility::Printf("Failed finalizing .nyxvt \"%ws\": %s\n", nyxvtFile.c_str(), writeError.c_str());
+            progress.LogMessage(std::string("Failed finalizing .nyxvt: ") + writeError);
             return false;
         }
 
-        Utility::Printf("Finished building .nyxvt cache \"%ws\" (%zu active textures).\n",
-            Utility::RemoveBasePath(nyxvtFile).c_str(), activeBuilt);
+        const double totalSec = std::max(1e-4, std::chrono::duration<double>(std::chrono::steady_clock::now() - buildStart).count());
+        const double totalMpx = static_cast<double>(totalPixels) / 1e6;
+        char finishSummary[256];
+        std::snprintf(
+            finishSummary,
+            sizeof(finishSummary),
+            "tex=%zu (GPU=%zu, CPU=%zu, Repack=%zu, Skip=%zu) | %.1f Mpx (%.2f Mpx/s)",
+            activeBuilt,
+            gpuEncodedCount,
+            cpuEncodedCount,
+            repackCount,
+            skippedCount,
+            totalMpx,
+            totalMpx / totalSec);
+        progress.Finish(finishSummary);
         return true;
     }
+}
+
+void SetTextureCompressPolicy(const TextureCompressPolicy& policy)
+{
+    std::lock_guard<std::mutex> lock(g_CompressPolicyMutex);
+    g_CompressPolicy = policy;
+    g_CompressPolicy.GpuTileChunkDim = std::clamp((g_CompressPolicy.GpuTileChunkDim + 3u) & ~3u, 128u, 1024u);
+}
+
+TextureCompressPolicy GetTextureCompressPolicy()
+{
+    std::lock_guard<std::mutex> lock(g_CompressPolicyMutex);
+    return g_CompressPolicy;
 }
 
 bool CompileTextureToNyxVt(
@@ -1050,4 +1577,147 @@ bool CompileSceneTexturesToNyxVt(
         active,
         forceRebuild,
         enableLz4);
+}
+
+bool EncodeVlmTilesBc6hBc7(
+    const VlmTileEncodeInput& input,
+    VlmEncodedMipChain& outEncoded,
+    std::string* outError)
+{
+    outEncoded = {};
+    const size_t expectedElements = static_cast<size_t>(input.Width) * input.Height * 4u;
+    const float* layer0Ptr = (input.Layer0Ptr != nullptr)
+        ? input.Layer0Ptr
+        : (input.Layer0IrradianceRGBA32F.size() == expectedElements ? input.Layer0IrradianceRGBA32F.data() : nullptr);
+    const uint8_t* layer1Ptr = (input.Layer1Ptr != nullptr)
+        ? input.Layer1Ptr
+        : (input.Layer1DirSunVisRGBA8.size() == expectedElements ? input.Layer1DirSunVisRGBA8.data() : nullptr);
+
+    if (input.Width == 0 || input.Height == 0 ||
+        (input.Width % 4u) != 0u || (input.Height % 4u) != 0u ||
+        layer0Ptr == nullptr || layer1Ptr == nullptr)
+    {
+        if (outError != nullptr)
+            *outError = "EncodeVlmTilesBc6hBc7: invalid dimensions or input buffer sizes";
+        return false;
+    }
+
+    Utility::ProgressReporter progress("[bake-lighting] Stage 4/4", 4.0, 2.0, 0.08);
+    progress.Update(0.0, "Preparing FP32/UNORM8 atlas buffers", true);
+
+    ScratchImage src0;
+    if (FAILED(src0.Initialize2D(DXGI_FORMAT_R32G32B32A32_FLOAT, input.Width, input.Height, 1, 1)))
+    {
+        if (outError != nullptr)
+            *outError = "EncodeVlmTilesBc6hBc7: failed to allocate FP32 Layer 0 image";
+        return false;
+    }
+    const Image* img0 = src0.GetImage(0, 0, 0);
+    for (uint32_t y = 0; y < input.Height; ++y)
+    {
+        std::memcpy(
+            img0->pixels + static_cast<size_t>(y) * img0->rowPitch,
+            layer0Ptr + static_cast<size_t>(y) * input.Width * 4u,
+            static_cast<size_t>(input.Width) * 4u * sizeof(float));
+    }
+
+    ScratchImage src1;
+    if (FAILED(src1.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM, input.Width, input.Height, 1, 1)))
+    {
+        if (outError != nullptr)
+            *outError = "EncodeVlmTilesBc6hBc7: failed to allocate UNORM8 Layer 1 image";
+        return false;
+    }
+    const Image* img1 = src1.GetImage(0, 0, 0);
+    for (uint32_t y = 0; y < input.Height; ++y)
+    {
+        std::memcpy(
+            img1->pixels + static_cast<size_t>(y) * img1->rowPitch,
+            layer1Ptr + static_cast<size_t>(y) * input.Width * 4u,
+            static_cast<size_t>(input.Width) * 4u);
+    }
+
+    const size_t fullMipCount = GetFullMipCount(input.Width, input.Height);
+    ScratchImage mips0;
+    ScratchImage mips1;
+    const TEX_FILTER_FLAGS mipFilter = static_cast<TEX_FILTER_FLAGS>(TEX_FILTER_BOX | TEX_FILTER_FORCE_NON_WIC);
+    const HRESULT hrMips0 = GenerateMipMaps(
+        src0.GetImages(), src0.GetImageCount(), src0.GetMetadata(), mipFilter, fullMipCount, mips0);
+    const HRESULT hrMips1 = GenerateMipMaps(
+        src1.GetImages(), src1.GetImageCount(), src1.GetMetadata(), mipFilter, fullMipCount, mips1);
+    if (FAILED(hrMips0) || FAILED(hrMips1))
+    {
+        if (outError != nullptr)
+        {
+            char msg[128];
+            std::snprintf(msg, sizeof(msg),
+                "EncodeVlmTilesBc6hBc7: GenerateMipMaps failed (hr0=0x%08X, hr1=0x%08X)",
+                static_cast<unsigned>(hrMips0), static_cast<unsigned>(hrMips1));
+            *outError = msg;
+        }
+        return false;
+    }
+
+    progress.Update(1.0, "Encoding Layer 0 BC6H Irradiance", true);
+
+    ScratchImage bc0;
+    ScratchImage bc1;
+    HRESULT hr0 = E_FAIL;
+    HRESULT hr1 = E_FAIL;
+    if (input.ParallelCpuFallback)
+    {
+        const TEX_COMPRESS_FLAGS bc6Flags = BuildCpuCompressFlags(DXGI_FORMAT_BC6H_UF16, input.Quality);
+        const TEX_COMPRESS_FLAGS bc7Flags = BuildCpuCompressFlags(DXGI_FORMAT_BC7_UNORM, input.Quality);
+        hr0 = Compress(mips0.GetImages(), mips0.GetImageCount(), mips0.GetMetadata(),
+            DXGI_FORMAT_BC6H_UF16, bc6Flags, TEX_THRESHOLD_DEFAULT, bc0);
+        progress.Update(2.5, "Encoding Layer 1 BC7 Gradient+SunVis", true);
+        hr1 = Compress(mips1.GetImages(), mips1.GetImageCount(), mips1.GetMetadata(),
+            DXGI_FORMAT_BC7_UNORM, bc7Flags, TEX_THRESHOLD_DEFAULT, bc1);
+    }
+    else
+    {
+        hr0 = CompressTexture(mips0, DXGI_FORMAT_BC6H_UF16, bc0, "VLM_Layer0_BC6H", &progress);
+        progress.Update(2.5, "Encoding Layer 1 BC7 Gradient+SunVis", true);
+        hr1 = CompressTexture(mips1, DXGI_FORMAT_BC7_UNORM, bc1, "VLM_Layer1_BC7", &progress);
+    }
+
+    if (FAILED(hr0) || FAILED(hr1))
+    {
+        if (outError != nullptr)
+        {
+            char msg[128];
+            std::snprintf(msg, sizeof(msg),
+                "EncodeVlmTilesBc6hBc7: BC6H/BC7 compression failed (hr0=0x%08X, hr1=0x%08X)",
+                static_cast<unsigned>(hr0), static_cast<unsigned>(hr1));
+            *outError = msg;
+        }
+        return false;
+    }
+
+    progress.Update(3.5, "Collecting BC mip slices", true);
+
+    outEncoded.Width = input.Width;
+    outEncoded.Height = input.Height;
+    outEncoded.Layer0Bc6hMips.resize(fullMipCount);
+    outEncoded.Layer1Bc7Mips.resize(fullMipCount);
+    outEncoded.RowPitches0.resize(fullMipCount);
+    outEncoded.RowPitches1.resize(fullMipCount);
+
+    for (size_t m = 0; m < fullMipCount; ++m)
+    {
+        const Image* slice0 = bc0.GetImage(m, 0, 0);
+        const Image* slice1 = bc1.GetImage(m, 0, 0);
+        if (slice0 == nullptr || slice1 == nullptr)
+            return false;
+
+        outEncoded.RowPitches0[m] = static_cast<uint32_t>(slice0->rowPitch);
+        outEncoded.RowPitches1[m] = static_cast<uint32_t>(slice1->rowPitch);
+        outEncoded.Layer0Bc6hMips[m].assign(slice0->pixels, slice0->pixels + slice0->slicePitch);
+        outEncoded.Layer1Bc7Mips[m].assign(slice1->pixels, slice1->pixels + slice1->slicePitch);
+    }
+
+    char doneDetail[96];
+    std::snprintf(doneDetail, sizeof(doneDetail), "%ux%u (%zu mips BC6H+BC7)", input.Width, input.Height, fullMipCount);
+    progress.Finish(doneDetail);
+    return true;
 }

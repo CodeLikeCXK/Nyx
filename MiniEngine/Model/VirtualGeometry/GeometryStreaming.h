@@ -4,8 +4,23 @@
 #include "Model.h"
 #include "MeshletStructs.h"
 
+namespace Graphics
+{
+	struct DeviceCaps;
+}
+
 namespace GeometryStreaming
 {
+	struct ChunkBudgetConfig
+	{
+		uint32_t ChunkSizeBytes = 32u * 1024u * 1024u;
+		uint32_t MaxUploadPagesPerFrame = 64u;
+		uint32_t MaxPendingPages = 128u;
+	};
+
+	void ConfigureChunkBudget(const Graphics::DeviceCaps& caps);
+	ChunkBudgetConfig GetChunkBudgetConfig();
+
 	extern StructuredBuffer m_HierarchyNodesGPU;
     extern StructuredBuffer m_GroupNodeIndicesGPU;
 	// Stable CPU chunk slots; released/retiring entries have no resource.

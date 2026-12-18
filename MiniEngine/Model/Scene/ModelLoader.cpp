@@ -23,6 +23,7 @@
 #include "glTFLoader.h"
 #include "TextureManager.h"
 #include "TextureConvert.h"
+#include "DeviceCaps.h"
 #include "GraphicsCommon.h"
 #include "Util/CommandLineArg.h"
 #include "lz4.h"
@@ -139,8 +140,19 @@ static bool LoadMaterialsInternal(Model& model,
         Utility::Printf("Invalid textureMaxSize; using %d.\n", D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
         maxTextureSize = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     }
+
+    const Graphics::DeviceCaps& caps = Graphics::GetDeviceCaps();
+    const bool applyUsageUmaCap =
+        (maxTextureSize == 0u) &&
+        !(TextureStreaming::IsVirtualTexturingEnabled() && Graphics::g_bVirtualTexturingSupported) &&
+        (caps.Tier == Graphics::FeatureTier::Compatibility || caps.IsUMA);
+    if (applyUsageUmaCap)
+    {
+        Utility::Printf("Compatibility/UMA tier without HW VT: capping resident textures (BaseColor/Normal=1024, Aux=512).\n");
+    }
     Utility::Printf("Model texture maximum dimension: %u (0 = original).\n", maxTextureSize);
     const uint32_t numTextures = (uint32_t)textureNames.size();
+    std::vector<uint32_t> perTextureMaxDim(numTextures, maxTextureSize);
     for (const MaterialTextureBindingData& binding : materialBindings)
     {
         if (!IsValidTextureAddressMode(binding.AddressU) || !IsValidTextureAddressMode(binding.AddressV))
@@ -152,6 +164,25 @@ static bool LoadMaterialsInternal(Model& model,
         {
             Utility::Printf("Error: Material textureId %u out of range (numTextures=%u).\n", binding.TextureId, numTextures);
             return false;
+        }
+        if (applyUsageUmaCap && binding.TextureId != MATERIAL_INVALID_TEXTURE_ID && binding.TextureId < numTextures)
+        {
+            const bool isDetailMap =
+                (binding.Usage == MATERIAL_TEXTURE_USAGE_BASE_COLOR) ||
+                (binding.Usage == MATERIAL_TEXTURE_USAGE_NORMAL);
+            const uint32_t usageCap = isDetailMap ? 1024u : 512u;
+            if (perTextureMaxDim[binding.TextureId] == 0u)
+                perTextureMaxDim[binding.TextureId] = usageCap;
+            else
+                perTextureMaxDim[binding.TextureId] = std::max(perTextureMaxDim[binding.TextureId], usageCap);
+        }
+    }
+    if (applyUsageUmaCap)
+    {
+        for (uint32_t ti = 0; ti < numTextures; ++ti)
+        {
+            if (perTextureMaxDim[ti] == 0u)
+                perTextureMaxDim[ti] = 512u;
         }
     }
 
@@ -264,7 +295,7 @@ static bool LoadMaterialsInternal(Model& model,
                 }
 
                 model.textures[ti] = TextureManager::LoadNyxVtTexture(
-                    model.m_VtContainer, static_cast<uint32_t>(ti), kMagenta2D, false, maxTextureSize);
+                    model.m_VtContainer, static_cast<uint32_t>(ti), kMagenta2D, false, perTextureMaxDim[ti]);
                 continue;
             }
         }
@@ -275,7 +306,7 @@ static bool LoadMaterialsInternal(Model& model,
         CompileTextureOnDemand(originalFile, conversionFlags);
 
         std::wstring ddsFile = Utility::RemoveExtension(originalFile) + L".dds";
-        model.textures[ti] = TextureManager::LoadDDSFromFile(ddsFile, kMagenta2D, false, maxTextureSize);
+        model.textures[ti] = TextureManager::LoadDDSFromFile(ddsFile, kMagenta2D, false, perTextureMaxDim[ti]);
     }
 
     model.m_MaterialTextureBindingsCPU.clear();

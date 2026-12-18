@@ -44,6 +44,7 @@ struct MeshletBuildSettings
 	// Minimum per-cluster exponent for 2D quantized UV compression (-16 => 1/65536 step,
 	// 0.25 texel at 16K resolution, covering |UV| <= 128 identically across neighboring clusters).
 	int32_t UvMinExponent = Renderer::kCompressedUvDefaultMinExponent;
+	int32_t LmUvMinExponent = Renderer::kCompressedUvDefaultMinExponent;
 };
 
 struct GroupPackage
@@ -135,6 +136,16 @@ public:
 		const MeshletBuildArgs& buildArgs,
 		const IntermediateBuild& intermediate,
 		int32_t sharedPositionExponent);
+
+	// Locks group seams plus dedicated LM UV chart seam vertices during LOD simplification.
+	static void BuildVertexLocksWithLmUvSeams(
+		const std::vector<Group>& groups,
+		const std::vector<uint32_t>& groupIds,
+		const std::vector<Meshlet>& current,
+		const std::vector<uint32_t>& posRemap,
+		const std::vector<uint8_t>& lmUvSeamFlags,
+		size_t vertexCount,
+		std::vector<unsigned char>& outVertexLock);
 private:
 
 	// LOD0: build meshlets directly from full model indices

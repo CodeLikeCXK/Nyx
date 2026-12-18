@@ -17,8 +17,15 @@ enum class GpuMemoryPool : uint8_t
     VtResidentTails,    // DEFAULT, ALLOW_ONLY_NON_RT_DS_TEXTURES, auto-ramping up to 64 MiB + committed fallback, MinAlign 64 KiB, NOT_ZEROED, Priority HIGH
     VtPhysicalTilePool, // DEFAULT, ALWAYS_COMMITTED, ALLOW_ONLY_NON_RT_DS_TEXTURES, NOT_ZEROED, Priority NORMAL
     VgGeometryChunks,   // DEFAULT, ALWAYS_COMMITTED, ALLOW_ONLY_BUFFERS, NOT_ZEROED, Priority NORMAL
+    VlmPhysicalTilePool,// DEFAULT, ALWAYS_COMMITTED, ALLOW_ONLY_NON_RT_DS_TEXTURES, NOT_ZEROED, Priority NORMAL
+    ProbeVolumePool,    // DEFAULT, ALLOW_ONLY_BUFFERS, NOT_ZEROED, Priority NORMAL
     Count
 };
+
+namespace Graphics
+{
+    struct DeviceCaps;
+}
 
 namespace GpuMemory
 {
@@ -47,9 +54,22 @@ namespace GpuMemory
         PoolStats VtResidentTails;
         PoolStats VtPhysicalTilePool;
         PoolStats VgGeometryChunks;
-        PoolStats StaticDefault; // Default-pool LOCAL allocations (LocalStats minus the 4 custom pools)
+        PoolStats VlmPhysicalTilePool;
+        PoolStats ProbeVolumePool;
+        PoolStats StaticDefault; // Default-pool LOCAL allocations (LocalStats minus the custom pools)
         PoolStats Staging;       // NonLocalStats (UPLOAD + READBACK on discrete GPUs; 0 on UMA)
     };
+
+    struct UmaBudgetConfig
+    {
+        uint64_t TotalCapBytes = 1536ull * 1024ull * 1024ull;
+        uint64_t VlmPoolCapBytes = 48ull * 1024ull * 1024ull;
+        uint64_t VlmUploadRingCapBytes = 4ull * 1024ull * 1024ull;
+        bool Active = false;
+    };
+
+    void ApplyUmaBudgetCaps(const Graphics::DeviceCaps& caps);
+    UmaBudgetConfig GetUmaBudgetCaps();
 
     // Initializes the D3D12MA allocator and named custom pools.
     // If adapter is null, resolves the DXGI adapter from device->GetAdapterLuid().

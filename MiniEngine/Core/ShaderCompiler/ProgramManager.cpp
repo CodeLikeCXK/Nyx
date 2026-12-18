@@ -11,11 +11,10 @@
 #include "ProgramManager.h"
 
 #include "ProgramReflection.h"
-#include "slang-com-ptr.h"
-#include "slang.h"
+#include "PrecompiledDxilBackend.h"
+#include "RuntimeSlangBackend.h"
 
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <unordered_map>
 
@@ -23,83 +22,12 @@
 #define NYX_DUMP_PROGRAM_REFLECTION 0
 #endif
 
-using Slang::ComPtr;
-
-struct ProgramManager::SessionState
-{
-    ComPtr<slang::IGlobalSession> GlobalSession;
-};
-
 namespace
 {
-    void AppendDiagnostics(slang::IBlob* diagnostics, std::string& buildLog)
-    {
-        if (diagnostics == nullptr || diagnostics->getBufferPointer() == nullptr)
-            return;
-
-        const char* text = static_cast<const char*>(diagnostics->getBufferPointer());
-        if (text[0] == 0)
-            return;
-
-        buildLog += text;
-        if (buildLog.empty() || buildLog.back() != '\n')
-            buildLog += "\n";
-    }
-
     void AppendLine(std::string& buildLog, const std::string& line)
     {
         buildLog += line;
         buildLog += "\n";
-    }
-
-    slang::CompilerOptionEntry MakeIntOption(
-        slang::CompilerOptionName name,
-        int32_t value)
-    {
-        slang::CompilerOptionEntry entry = {};
-        entry.name = name;
-        entry.value.kind = slang::CompilerOptionValueKind::Int;
-        entry.value.intValue0 = value;
-        return entry;
-    }
-
-    void DumpShaderBytecodeIfRequested(const ProgramDesc& desc, size_t entryPointIndex, slang::IBlob* code)
-    {
-        char shaderDumpDirectory[MAX_PATH];
-        const DWORD shaderDumpDirectoryLength = GetEnvironmentVariableA(
-            "NYX_SHADER_DUMP_DIR",
-            shaderDumpDirectory,
-            static_cast<DWORD>(std::size(shaderDumpDirectory)));
-        if (shaderDumpDirectoryLength >= std::size(shaderDumpDirectory))
-            return;
-
-        std::filesystem::path directory;
-        if (shaderDumpDirectoryLength > 0u)
-        {
-            directory = shaderDumpDirectory;
-        }
-#if defined(_DEBUG)
-        else
-        {
-            directory = "../Build/ShaderDumps";
-        }
-#else
-        else
-        {
-            return;
-        }
-#endif
-
-        std::error_code error;
-        std::filesystem::create_directories(directory, error);
-        if (error)
-            return;
-
-        const std::filesystem::path path = directory /
-            (std::to_string(std::hash<std::string>{}(desc.GetCacheKey())) + "-" +
-             std::to_string(static_cast<uint32_t>(desc.GetEntryPoints()[entryPointIndex].Stage)) + ".dxil");
-        std::ofstream stream(path, std::ios::binary);
-        stream.write(static_cast<const char*>(code->getBufferPointer()), code->getBufferSize());
     }
 
     const char* ParameterKindToString(ProgramParameterKind kind)
@@ -180,8 +108,11 @@ namespace
                 return false;
             }
 
-            const uint64_t firstEnd = static_cast<uint64_t>(first.Register) + first.Count;
-            if (firstEnd > static_cast<uint64_t>(UINT_MAX) + 1)
+            const bool firstUnbounded = (first.Count == UINT_MAX);
+            const uint64_t firstEnd = firstUnbounded
+                ? UINT64_MAX
+                : static_cast<uint64_t>(first.Register) + first.Count;
+            if (!firstUnbounded && firstEnd > static_cast<uint64_t>(UINT_MAX) + 1)
             {
                 AppendLine(buildLog, "[ProgramReflection] Binding range overflows: '" + first.Name + "'.");
                 return false;
@@ -193,7 +124,10 @@ namespace
                 if (firstNamespace != GetBindingNamespace(second.Kind) || first.Space != second.Space)
                     continue;
 
-                const uint64_t secondEnd = static_cast<uint64_t>(second.Register) + second.Count;
+                const bool secondUnbounded = (second.Count == UINT_MAX);
+                const uint64_t secondEnd = secondUnbounded
+                    ? UINT64_MAX
+                    : static_cast<uint64_t>(second.Register) + second.Count;
                 if (first.Register < secondEnd && second.Register < firstEnd)
                 {
                     AppendLine(
@@ -327,10 +261,11 @@ namespace
     }
 #endif
 
-    bool BuildRootSignatureFromReflection(
+    bool BuildRootSignatureInternal(
         const ProgramDesc& desc,
         std::vector<ProgramBinding>& bindings,
         bool usesDescriptorHeapIndexing,
+        bool allowUnboundedTables,
         RootSignature& rootSignature,
         std::string& buildLog)
     {
@@ -365,10 +300,27 @@ namespace
         std::vector<size_t> srvBindings;
         std::vector<size_t> uavBindings;
         std::vector<size_t> samplerBindings;
+        std::vector<size_t> unboundedSrvUavBindings;
+        std::vector<size_t> unboundedSamplerBindings;
         std::vector<size_t> staticSamplerBindings;
+
+        auto isUnboundedBinding = [allowUnboundedTables](const ProgramBinding& binding) -> bool
+        {
+            if (!allowUnboundedTables || !binding.IsDescriptorTableBinding())
+                return false;
+            return binding.Count == UINT_MAX || binding.Space > 0u;
+        };
 
         for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
         {
+            if (isUnboundedBinding(bindings[bindingIndex]))
+            {
+                if (bindings[bindingIndex].Kind == ProgramBindingKind::Sampler)
+                    unboundedSamplerBindings.push_back(bindingIndex);
+                else
+                    unboundedSrvUavBindings.push_back(bindingIndex);
+                continue;
+            }
             switch (bindings[bindingIndex].Kind)
             {
             case ProgramBindingKind::ConstantBuffer: cbvBindings.push_back(bindingIndex); break;
@@ -390,7 +342,9 @@ namespace
             static_cast<uint32_t>(rootBufferUAVBindings.size()) +
             (srvBindings.empty() ? 0u : 1u) +
             (uavBindings.empty() ? 0u : 1u) +
-            (samplerBindings.empty() ? 0u : 1u);
+            (samplerBindings.empty() ? 0u : 1u) +
+            (unboundedSrvUavBindings.empty() ? 0u : 1u) +
+            (unboundedSamplerBindings.empty() ? 0u : 1u);
         if (rootParamCount > 16)
         {
             AppendLine(buildLog, "[ProgramReflection] Auto root signature exceeds 16 root parameters.");
@@ -405,6 +359,8 @@ namespace
         rootSignatureDwordCount += srvBindings.empty() ? 0u : 1u;
         rootSignatureDwordCount += uavBindings.empty() ? 0u : 1u;
         rootSignatureDwordCount += samplerBindings.empty() ? 0u : 1u;
+        rootSignatureDwordCount += unboundedSrvUavBindings.empty() ? 0u : 1u;
+        rootSignatureDwordCount += unboundedSamplerBindings.empty() ? 0u : 1u;
         if (rootSignatureDwordCount > 64)
         {
             AppendLine(
@@ -424,8 +380,7 @@ namespace
                 descriptorCount += bindings[bindingIndex].Count;
 
             // DynamicDescriptorHeap currently tracks assigned table slots with
-            // a 32-bit bitmap. Reject larger reflected tables instead of
-            // allowing undefined shifts and incomplete descriptor copies.
+            // a 32-bit bitmap. Reject larger reflected regular tables.
             if (descriptorCount > 32)
             {
                 AppendLine(
@@ -529,6 +484,40 @@ namespace
         initDescriptorTable(uavBindings, D3D12_DESCRIPTOR_RANGE_TYPE_UAV);
         initDescriptorTable(samplerBindings, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER);
 
+        auto initUnboundedTable = [&rootSignature, &bindings, &rootIndex](
+            const std::vector<size_t>& bindingIndices)
+        {
+            if (bindingIndices.empty())
+                return;
+
+            const uint32_t tableRootIndex = rootIndex++;
+            rootSignature[tableRootIndex].InitAsDescriptorTable(
+                static_cast<UINT>(bindingIndices.size()));
+
+            for (UINT rangeIndex = 0; rangeIndex < bindingIndices.size(); ++rangeIndex)
+            {
+                ProgramBinding& binding = bindings[bindingIndices[rangeIndex]];
+                binding.RootIndex = tableRootIndex;
+                binding.TableOffset = 0;
+                D3D12_DESCRIPTOR_RANGE_TYPE rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                if (binding.Kind == ProgramBindingKind::UAV)
+                    rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+                else if (binding.Kind == ProgramBindingKind::Sampler)
+                    rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+
+                rootSignature[tableRootIndex].SetTableRange(
+                    rangeIndex,
+                    rangeType,
+                    binding.Register,
+                    binding.Count,
+                    binding.Space,
+                    0u);
+            }
+        };
+
+        initUnboundedTable(unboundedSrvUavBindings);
+        initUnboundedTable(unboundedSamplerBindings);
+
         for (size_t bindingIndex : staticSamplerBindings)
         {
             ProgramBinding& binding = bindings[bindingIndex];
@@ -549,6 +538,12 @@ namespace
         const std::string rootSignatureName =
             "Program RS: " + Utility::RemoveBasePath(desc.GetSourceFile());
         D3D12_ROOT_SIGNATURE_FLAGS rootSignatureFlags = desc.GetRootSignatureFlags();
+        if (allowUnboundedTables)
+        {
+            rootSignatureFlags &= ~(
+                D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+                D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED);
+        }
 
 #if defined(_DEBUG) && NYX_DUMP_PROGRAM_REFLECTION
         Utility::Printf("[ProgramReflection] Creating root signature '%s':\n", rootSignatureName.c_str());
@@ -578,10 +573,66 @@ namespace
     }
 }
 
+bool ProgramManager::BuildRootSignatureFromReflection(
+    const ProgramDesc& desc,
+    std::vector<ProgramBinding>& bindings,
+    bool usesDescriptorHeapIndexing,
+    RootSignature& rootSignature,
+    std::string& buildLog)
+{
+    return BuildRootSignatureInternal(
+        desc,
+        bindings,
+        usesDescriptorHeapIndexing,
+        desc.GetTargetProfile() == "sm_6_2",
+        rootSignature,
+        buildLog);
+}
+
+bool ProgramManager::BuildUnboundedTableRootSig(
+    const ProgramDesc& desc,
+    std::vector<ProgramBinding>& bindings,
+    RootSignature& rootSignature,
+    std::string& buildLog)
+{
+    return BuildRootSignatureInternal(desc, bindings, false, true, rootSignature, buildLog);
+}
+
 ProgramManager& ProgramManager::Get()
 {
     static ProgramManager s_Manager;
     return s_Manager;
+}
+
+void ProgramManager::SetShaderBackend(std::unique_ptr<IShaderBackend> backend)
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    m_Backend = std::move(backend);
+    m_Cache.clear();
+}
+
+IShaderBackend& ProgramManager::EnsureBackend()
+{
+    if (!m_Backend)
+    {
+#if !defined(NYX_ENABLE_RUNTIME_SLANG) || NYX_ENABLE_RUNTIME_SLANG
+        m_Backend = std::make_unique<RuntimeSlangBackend>();
+#else
+        std::string archivePath = "Shaders_sm62.nyxshdr";
+        if (!std::filesystem::exists(archivePath))
+        {
+            wchar_t exePath[MAX_PATH] = {};
+            if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0)
+            {
+                const std::filesystem::path candidate = std::filesystem::path(exePath).parent_path() / L"Shaders_sm62.nyxshdr";
+                if (std::filesystem::exists(candidate))
+                    archivePath = candidate.string();
+            }
+        }
+        m_Backend = std::make_unique<PrecompiledDxilBackend>(archivePath);
+#endif
+    }
+    return *m_Backend;
 }
 
 std::shared_ptr<Program> ProgramManager::GetProgram(const ProgramDesc& desc, std::string* outBuildLog)
@@ -613,213 +664,7 @@ void ProgramManager::ClearCache()
     m_Cache.clear();
 }
 
-bool ProgramManager::EnsureGlobalSession(std::string& buildLog)
-{
-    if (m_SessionState && m_SessionState->GlobalSession)
-        return true;
-
-    m_SessionState.reset(new SessionState());
-    const SlangResult result = slang::createGlobalSession(m_SessionState->GlobalSession.writeRef());
-    if (SLANG_FAILED(result))
-    {
-        AppendLine(buildLog, "Failed to create shader compilation global session.");
-        m_SessionState.reset();
-        return false;
-    }
-    return true;
-}
-
 std::shared_ptr<Program> ProgramManager::BuildProgram(const ProgramDesc& desc, std::string& buildLog)
 {
-    buildLog.clear();
-    if (!desc.IsValid())
-    {
-        AppendLine(buildLog, "Invalid ProgramDesc. Source file and at least one entry point are required.");
-        return nullptr;
-    }
-    if (!EnsureGlobalSession(buildLog))
-        return nullptr;
-
-    slang::TargetDesc targetDesc = {};
-    targetDesc.format = SLANG_DXIL;
-    targetDesc.profile = m_SessionState->GlobalSession->findProfile(desc.GetTargetProfile().c_str());
-    if (targetDesc.profile == SLANG_PROFILE_UNKNOWN)
-    {
-        AppendLine(buildLog, "Unknown shader target profile: " + desc.GetTargetProfile());
-        return nullptr;
-    }
-
-    std::vector<slang::CompilerOptionEntry> compilerOptions;
-#if defined(_DEBUG)
-    constexpr int32_t kOptimizationLevel = SLANG_OPTIMIZATION_LEVEL_DEFAULT;
-#else
-    constexpr int32_t kOptimizationLevel = SLANG_OPTIMIZATION_LEVEL_HIGH;
-#endif
-    compilerOptions.push_back(MakeIntOption(
-        slang::CompilerOptionName::Optimization,
-        kOptimizationLevel));
-
-    if (desc.GetGenerateDebugInfo())
-    {
-#if defined(PROFILE)
-        constexpr int32_t kDebugInfoLevel = SLANG_DEBUG_INFO_LEVEL_STANDARD;
-#else
-        constexpr int32_t kDebugInfoLevel = SLANG_DEBUG_INFO_LEVEL_MAXIMAL;
-#endif
-        compilerOptions.push_back(MakeIntOption(
-            slang::CompilerOptionName::DebugInformation,
-            kDebugInfoLevel));
-        compilerOptions.push_back(MakeIntOption(
-            slang::CompilerOptionName::DebugInformationFormat,
-            SLANG_DEBUG_INFO_FORMAT_C7));
-    }
-    targetDesc.compilerOptionEntries = compilerOptions.data();
-    targetDesc.compilerOptionEntryCount = static_cast<uint32_t>(compilerOptions.size());
-
-    std::vector<std::string> searchPaths;
-    const std::string basePath = Utility::GetBasePath(desc.GetSourceFile());
-    if (!basePath.empty())
-        searchPaths.push_back(basePath);
-    for (const std::string& includeDirectory : desc.GetIncludeDirectories())
-        searchPaths.push_back(includeDirectory);
-
-    std::vector<const char*> searchPathPtrs;
-    searchPathPtrs.reserve(searchPaths.size());
-    for (const std::string& path : searchPaths)
-        searchPathPtrs.push_back(path.c_str());
-
-    std::vector<slang::PreprocessorMacroDesc> macros;
-    macros.reserve(desc.GetDefines().size());
-    for (const ProgramDesc::Define& define : desc.GetDefines())
-    {
-        slang::PreprocessorMacroDesc macro = {};
-        macro.name = define.Name.c_str();
-        macro.value = define.Value.c_str();
-        macros.push_back(macro);
-    }
-
-    slang::SessionDesc sessionDesc = {};
-    sessionDesc.targets = &targetDesc;
-    sessionDesc.targetCount = 1;
-    sessionDesc.defaultMatrixLayoutMode = SLANG_MATRIX_LAYOUT_COLUMN_MAJOR;
-    sessionDesc.searchPaths = searchPathPtrs.empty() ? nullptr : searchPathPtrs.data();
-    sessionDesc.searchPathCount = static_cast<SlangInt>(searchPathPtrs.size());
-    sessionDesc.preprocessorMacros = macros.empty() ? nullptr : macros.data();
-    sessionDesc.preprocessorMacroCount = static_cast<SlangInt>(macros.size());
-
-    ComPtr<slang::ISession> session;
-    SlangResult result = m_SessionState->GlobalSession->createSession(sessionDesc, session.writeRef());
-    if (SLANG_FAILED(result) || !session)
-    {
-        AppendLine(buildLog, "Failed to create shader compilation session.");
-        return nullptr;
-    }
-
-    ComPtr<slang::IBlob> diagnostics;
-    slang::IModule* module = session->loadModule(desc.GetSourceFile().c_str(), diagnostics.writeRef());
-    AppendDiagnostics(diagnostics, buildLog);
-    if (!module)
-    {
-        AppendLine(buildLog, "Failed to load shader module: " + desc.GetSourceFile());
-        return nullptr;
-    }
-
-    std::vector<ComPtr<slang::IEntryPoint>> entryPoints;
-    std::vector<slang::IComponentType*> componentTypes;
-    componentTypes.reserve(desc.GetEntryPoints().size() + 1);
-    componentTypes.push_back(module);
-
-    for (const ProgramDesc::EntryPoint& entryPointDesc : desc.GetEntryPoints())
-    {
-        ComPtr<slang::IEntryPoint> entryPoint;
-        result = module->findEntryPointByName(entryPointDesc.Name.c_str(), entryPoint.writeRef());
-        if (SLANG_FAILED(result) || !entryPoint)
-        {
-            AppendLine(buildLog, "Failed to find shader entry point: " + entryPointDesc.Name);
-            return nullptr;
-        }
-        componentTypes.push_back(entryPoint);
-        entryPoints.push_back(entryPoint);
-    }
-
-    ComPtr<slang::IComponentType> composedProgram;
-    diagnostics = nullptr;
-    result = session->createCompositeComponentType(
-        componentTypes.data(),
-        componentTypes.size(),
-        composedProgram.writeRef(),
-        diagnostics.writeRef());
-    AppendDiagnostics(diagnostics, buildLog);
-    if (SLANG_FAILED(result) || !composedProgram)
-    {
-        AppendLine(buildLog, "Failed to compose shader program.");
-        return nullptr;
-    }
-
-    ComPtr<slang::IComponentType> linkedProgram;
-    diagnostics = nullptr;
-    result = composedProgram->link(linkedProgram.writeRef(), diagnostics.writeRef());
-    AppendDiagnostics(diagnostics, buildLog);
-    if (SLANG_FAILED(result) || !linkedProgram)
-    {
-        AppendLine(buildLog, "Failed to link shader program.");
-        return nullptr;
-    }
-
-    std::shared_ptr<Program> program(new Program(desc, m_NextVersionId++, buildLog));
-    const int targetIndex = 0;
-
-    ComPtr<slang::IBlob> layoutDiagnostics;
-    slang::ProgramLayout* layout = linkedProgram->getLayout(targetIndex, layoutDiagnostics.writeRef());
-    AppendDiagnostics(layoutDiagnostics, buildLog);
-    if (layout == nullptr)
-    {
-        AppendLine(buildLog, "Failed to reflect shader program layout.");
-        return nullptr;
-    }
-
-    ProgramReflection& reflection = program->GetMutableReflection();
-    if (!ReflectProgramLayout(desc, layout, reflection, buildLog))
-        return nullptr;
-    if (!BuildRootSignatureFromReflection(
-        desc,
-        reflection.GetMutableBindings(),
-        reflection.UsesDescriptorHeapIndexing(),
-        program->GetMutableRootSignature(),
-        buildLog))
-    {
-        return nullptr;
-    }
-
-    for (size_t entryPointIndex = 0; entryPointIndex < desc.GetEntryPoints().size(); ++entryPointIndex)
-    {
-        ComPtr<slang::IBlob> code;
-        diagnostics = nullptr;
-        result = linkedProgram->getEntryPointCode(
-            static_cast<SlangInt>(entryPointIndex),
-            targetIndex,
-            code.writeRef(),
-            diagnostics.writeRef());
-        AppendDiagnostics(diagnostics, buildLog);
-        if (SLANG_FAILED(result) || !code)
-        {
-            AppendLine(
-                buildLog,
-                "Failed to emit shader bytecode for entry point: " +
-                desc.GetEntryPoints()[entryPointIndex].Name);
-            return nullptr;
-        }
-
-        DumpShaderBytecodeIfRequested(desc, entryPointIndex, code);
-        program->SetBytecode(
-            desc.GetEntryPoints()[entryPointIndex].Stage,
-            code->getBufferPointer(),
-            code->getBufferSize());
-    }
-
-#if defined(_DEBUG) && NYX_DUMP_PROGRAM_REFLECTION
-    AppendReflectionDebugLog(reflection, buildLog);
-#endif
-    program->SetBuildLog(buildLog);
-    return program;
+    return EnsureBackend().BuildOrLoadProgram(desc, m_NextVersionId++, buildLog);
 }

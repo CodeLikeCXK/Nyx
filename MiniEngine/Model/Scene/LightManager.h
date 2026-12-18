@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright (c) Microsoft. All rights reserved.
 // This code is licensed under the MIT License (MIT).
 // THIS CODE IS PROVIDED *AS IS* WITHOUT WARRANTY OF
@@ -21,6 +21,7 @@ class ByteAddressBuffer;
 class ColorBuffer;
 class ShadowBuffer;
 class GraphicsContext;
+class BoolVar;
 class IntVar;
 class NumVar;
 class ModelInstance;
@@ -40,6 +41,7 @@ namespace Lighting
 {
     extern IntVar LightGridDim;
     extern NumVar IBLIntensity;
+    extern BoolVar ShowSh9ProbeSpheres;
 
     enum { MaxLights = 128 };
 

@@ -38,9 +38,23 @@ class Program;
 struct Mesh;
 struct Joint;
 
+namespace Graphics
+{
+    struct DeviceCaps;
+}
+
 namespace Renderer
 {
     using namespace Math;
+
+    class LightingPolicy;
+    class DynamicLocalLightArray;
+    class IDagCuller;
+    class BfsIndirectDagCuller;
+    class IVisBufferRasterizer;
+    class IShadowBackend;
+    class VirtualLightmapSystem;
+    class ProbeVolumeSystem;
 
     bool IsCullFrozen();
     uint32_t GetViewMode();
@@ -339,6 +353,21 @@ namespace Renderer
 
     void Initialize(void);
     void Shutdown(void);
+    void ConfigureBackends(const Graphics::DeviceCaps& caps, const LightingPolicy& policy);
+    void RenderDeferredLighting(
+        GraphicsContext& gfxContext,
+        const RenderView& view,
+        const FrameConstants& frame);
+    DynamicLocalLightArray& GetHybridDynamicLights();
+    IShadowBackend* GetShadowBackend();
+    BfsIndirectDagCuller* GetBfsDagCuller();
+    void SetActiveBakedGiSystems(
+        const VirtualLightmapSystem* vlm,
+        const ProbeVolumeSystem* probes,
+        const LightingPolicy* policy);
+    const VirtualLightmapSystem* GetActiveVirtualLightmapSystem();
+    const ProbeVolumeSystem* GetActiveProbeVolumeSystem();
+    const LightingPolicy* GetActiveLightingPolicy();
 
     std::string GetModelShaderPath(const char* shaderFileName);
     bool IsDiscreteDebugView();

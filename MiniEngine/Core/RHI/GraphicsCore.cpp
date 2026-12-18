@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright (c) Microsoft. All rights reserved.
 // This code is licensed under the MIT License (MIT).
 // THIS CODE IS PROVIDED *AS IS* WITHOUT WARRANTY OF
@@ -59,7 +59,13 @@ namespace Graphics
     bool g_bVirtualTexturingSupported = false;
 
     ID3D12Device2* g_Device = nullptr;
+    DeviceCaps g_DeviceCaps = {};
     static uint64_t s_DedicatedVideoMemory = 0;
+
+    const DeviceCaps& GetDeviceCaps()
+    {
+        return g_DeviceCaps;
+    }
 
     bool QueryVideoMemoryInfo(VideoMemoryInfo& info)
     {
@@ -271,8 +277,8 @@ namespace Graphics
 	}
 }
 
-// Initialize the DirectX resources required to run.
-void Graphics::Initialize(bool RequireDXRSupport)
+// Shared core device initialization (supports both windowed runtime and headless CLI baker).
+static bool InitializeDeviceCore(bool RequireDXRSupport, bool forceWarp, bool bakerMode)
 {
     Microsoft::WRL::ComPtr<ID3D12Device2> pDevice;
 
@@ -309,7 +315,7 @@ void Graphics::Initialize(bool RequireDXRSupport)
         }
 
 #if _DEBUG
-        ComPtr<IDXGIInfoQueue> dxgiInfoQueue;
+        Microsoft::WRL::ComPtr<IDXGIInfoQueue> dxgiInfoQueue;
         if (SUCCEEDED(DXGIGetDebugInterface1(0, IID_PPV_ARGS(dxgiInfoQueue.GetAddressOf()))))
         {
             dxgiFactoryFlags = DXGI_CREATE_FACTORY_DEBUG;
@@ -336,14 +342,15 @@ void Graphics::Initialize(bool RequireDXRSupport)
     // Create the D3D graphics device
     Microsoft::WRL::ComPtr<IDXGIAdapter1> pAdapter;
 
-    uint32_t bUseWarpDriver = false;
-    CommandLineArgs::GetInteger(L"warp", bUseWarpDriver);
+    uint32_t bUseWarpDriver = forceWarp ? 1u : 0u;
+    if (!forceWarp)
+        CommandLineArgs::GetInteger(L"warp", bUseWarpDriver);
 
-    uint32_t desiredVendor = GetDesiredGPUVendor();
+    uint32_t desiredVendor = Graphics::GetDesiredGPUVendor();
 
     if (desiredVendor)
     {
-        Utility::Printf(L"Looking for a %s GPU\n", GPUVendorToString(desiredVendor));
+        Utility::Printf(L"Looking for a %s GPU\n", Graphics::GPUVendorToString(desiredVendor));
     }
 
     // Temporary workaround because SetStablePowerState() is crashing
@@ -351,49 +358,54 @@ void Graphics::Initialize(bool RequireDXRSupport)
 
     if (!bUseWarpDriver)
     {
-		ComPtr<IDXGIFactory6> factory6;
-		CreateDXGIFactory1(IID_PPV_ARGS(&factory6));
+        for (UINT i = 0;
+            SUCCEEDED(dxgiFactory->EnumAdapterByGpuPreference(
+                i,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                IID_PPV_ARGS(pAdapter.ReleaseAndGetAddressOf())));
+            ++i)
+        {
+            if (!pAdapter)
+                break;
 
-		for (UINT i = 0;
-			factory6->EnumAdapterByGpuPreference(
-				i,
-				DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-				IID_PPV_ARGS(&pAdapter)) != DXGI_ERROR_NOT_FOUND;
-			++i)
-		{
-			DXGI_ADAPTER_DESC1 desc;
-            pAdapter->GetDesc1(&desc);
+            DXGI_ADAPTER_DESC1 desc = {};
+            if (FAILED(pAdapter->GetDesc1(&desc)))
+                continue;
 
-			if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+            if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
                 (desiredVendor && desc.VendorId != desiredVendor))
-				continue;
+                continue;
 
-			if (FAILED(D3D12CreateDevice(
+            if (FAILED(D3D12CreateDevice(
                 pAdapter.Get(),
-				D3D_FEATURE_LEVEL_11_0,
-				IID_PPV_ARGS(&g_Device))))
-				continue;
+                D3D_FEATURE_LEVEL_11_0,
+                IID_PPV_ARGS(&Graphics::g_Device))))
+                continue;
 
             Utility::Printf(L"Selected GPU:  %s (%u MB)\n", desc.Description, desc.DedicatedVideoMemory >> 20);
-			break;
-		}
+            break;
+        }
     }
 
-    if (RequireDXRSupport && !g_Device)
+    if (RequireDXRSupport && !Graphics::g_Device)
     {
         Utility::Printf("Unable to find a DXR-capable device. Halting.\n");
-        __debugbreak();
+        if (!bakerMode)
+            __debugbreak();
+        return false;
     }
 
-    if (g_Device == nullptr)
+    if (Graphics::g_Device == nullptr)
     {
         if (bUseWarpDriver)
             Utility::Print("WARP software adapter requested.  Initializing...\n");
         else
             Utility::Print("Failed to find a hardware adapter.  Falling back to WARP.\n");
-        ASSERT_SUCCEEDED(dxgiFactory->EnumWarpAdapter(MY_IID_PPV_ARGS(&pAdapter)));
-        ASSERT_SUCCEEDED(D3D12CreateDevice(pAdapter.Get(), D3D_FEATURE_LEVEL_11_0, MY_IID_PPV_ARGS(&pDevice)));
-        g_Device = pDevice.Detach();
+        if (FAILED(dxgiFactory->EnumWarpAdapter(MY_IID_PPV_ARGS(&pAdapter))))
+            return false;
+        if (FAILED(D3D12CreateDevice(pAdapter.Get(), D3D_FEATURE_LEVEL_11_0, MY_IID_PPV_ARGS(&pDevice))))
+            return false;
+        Graphics::g_Device = pDevice.Detach();
     }
 #ifndef RELEASE
     else
@@ -416,55 +428,37 @@ void Graphics::Initialize(bool RequireDXRSupport)
 
         // Prevent the GPU from overclocking or underclocking to get consistent timings
         if (DeveloperModeEnabled)
-            g_Device->SetStablePowerState(TRUE);
+            Graphics::g_Device->SetStablePowerState(TRUE);
     }
-#endif	
+#endif
 
     // Retain dedicated VRAM capacity of the selected adapter (including WARP fallback).
-    DXGI_ADAPTER_DESC1 adapterDesc{};
-    pAdapter->GetDesc1(&adapterDesc);
-    s_DedicatedVideoMemory = adapterDesc.DedicatedVideoMemory;
+    if (pAdapter != nullptr)
+    {
+        DXGI_ADAPTER_DESC1 adapterDesc{};
+        pAdapter->GetDesc1(&adapterDesc);
+        Graphics::s_DedicatedVideoMemory = adapterDesc.DedicatedVideoMemory;
+    }
 
 #if _DEBUG
     ID3D12InfoQueue* pInfoQueue = nullptr;
-    if (SUCCEEDED(g_Device->QueryInterface(MY_IID_PPV_ARGS(&pInfoQueue))))
+    if (SUCCEEDED(Graphics::g_Device->QueryInterface(MY_IID_PPV_ARGS(&pInfoQueue))))
     {
-        // Suppress whole categories of messages
-        //D3D12_MESSAGE_CATEGORY Categories[] = {};
-
-        // Suppress messages based on their severity level
-        D3D12_MESSAGE_SEVERITY Severities[] = 
+        D3D12_MESSAGE_SEVERITY Severities[] =
         {
             D3D12_MESSAGE_SEVERITY_INFO
         };
 
-        // Suppress individual messages by their ID
         D3D12_MESSAGE_ID DenyIds[] =
         {
-            // This occurs when there are uninitialized descriptors in a descriptor table, even when a
-            // shader does not access the missing descriptors.  I find this is common when switching
-            // shader permutations and not wanting to change much code to reorder resources.
             D3D12_MESSAGE_ID_INVALID_DESCRIPTOR_HANDLE,
-
-            // Triggered when a shader does not export all color components of a render target, such as
-            // when only writing RGB to an R10G10B10A2 buffer, ignoring alpha.
             D3D12_MESSAGE_ID_CREATEGRAPHICSPIPELINESTATE_PS_OUTPUT_RT_OUTPUT_MISMATCH,
-
-            // This occurs when a descriptor table is unbound even when a shader does not access the missing
-            // descriptors.  This is common with a root signature shared between disparate shaders that
-            // don't all need the same types of resources.
             D3D12_MESSAGE_ID_COMMAND_LIST_DESCRIPTOR_TABLE_NOT_SET,
-
-            // RESOURCE_BARRIER_DUPLICATE_SUBRESOURCE_TRANSITIONS
             D3D12_MESSAGE_ID_RESOURCE_BARRIER_DUPLICATE_SUBRESOURCE_TRANSITIONS,
-
-            // Ignoring InitialState D3D12_RESOURCE_STATE_COPY_DEST. Buffers are effectively created in state D3D12_RESOURCE_STATE_COMMON.
             D3D12_MESSAGE_ID_CREATERESOURCE_STATE_IGNORED,
         };
 
         D3D12_INFO_QUEUE_FILTER NewFilter = {};
-        //NewFilter.DenyList.NumCategories = _countof(Categories);
-        //NewFilter.DenyList.pCategoryList = Categories;
         NewFilter.DenyList.NumSeverities = _countof(Severities);
         NewFilter.DenyList.pSeverityList = Severities;
         NewFilter.DenyList.NumIDs = _countof(DenyIds);
@@ -475,18 +469,14 @@ void Graphics::Initialize(bool RequireDXRSupport)
     }
 #endif
 
-    // We like to do read-modify-write operations on UAVs during post processing.  To support that, we
-    // need to either have the hardware do typed UAV loads of R11G11B10_FLOAT or we need to manually
-    // decode an R32_UINT representation of the same buffer.  This code determines if we get the hardware
-    // load support.
-    g_TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
-    g_SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
-    g_bVirtualTexturingSupported = false;
+    Graphics::g_TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+    Graphics::g_SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
+    Graphics::g_bVirtualTexturingSupported = false;
 
     D3D12_FEATURE_DATA_D3D12_OPTIONS FeatureData = {};
-    if (SUCCEEDED(g_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &FeatureData, sizeof(FeatureData))))
+    if (SUCCEEDED(Graphics::g_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &FeatureData, sizeof(FeatureData))))
     {
-        g_TiledResourcesTier = FeatureData.TiledResourcesTier;
+        Graphics::g_TiledResourcesTier = FeatureData.TiledResourcesTier;
 
         if (FeatureData.TypedUAVLoadAdditionalFormats)
         {
@@ -495,45 +485,62 @@ void Graphics::Initialize(bool RequireDXRSupport)
                 DXGI_FORMAT_R11G11B10_FLOAT, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE
             };
 
-            if (SUCCEEDED(g_Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &Support, sizeof(Support))) &&
+            if (SUCCEEDED(Graphics::g_Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &Support, sizeof(Support))) &&
                 (Support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0)
             {
-                g_bTypedUAVLoadSupport_R11G11B10_FLOAT = true;
+                Graphics::g_bTypedUAVLoadSupport_R11G11B10_FLOAT = true;
             }
 
             Support.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
-            if (SUCCEEDED(g_Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &Support, sizeof(Support))) &&
+            if (SUCCEEDED(Graphics::g_Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &Support, sizeof(Support))) &&
                 (Support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0)
             {
-                g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT = true;
+                Graphics::g_bTypedUAVLoadSupport_R16G16B16A16_FLOAT = true;
             }
         }
     }
 
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 Options7 = {};
-    if (SUCCEEDED(g_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &Options7, sizeof(Options7))))
+    if (SUCCEEDED(Graphics::g_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &Options7, sizeof(Options7))))
     {
-        g_SamplerFeedbackTier = Options7.SamplerFeedbackTier;
+        Graphics::g_SamplerFeedbackTier = Options7.SamplerFeedbackTier;
     }
 
-    g_bVirtualTexturingSupported =
-        (g_TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_2) &&
-        (g_SamplerFeedbackTier >= D3D12_SAMPLER_FEEDBACK_TIER_0_9);
+    Graphics::g_bVirtualTexturingSupported =
+        (Graphics::g_TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_2) &&
+        (Graphics::g_SamplerFeedbackTier >= D3D12_SAMPLER_FEEDBACK_TIER_0_9);
     Utility::Printf("D3D12 VirtualTexturingSupported: %s (TiledResourcesTier=%u, SamplerFeedbackTier=%u)\n",
-        g_bVirtualTexturingSupported ? "true" : "false",
-        static_cast<uint32_t>(g_TiledResourcesTier),
-        static_cast<uint32_t>(g_SamplerFeedbackTier));
+        Graphics::g_bVirtualTexturingSupported ? "true" : "false",
+        static_cast<uint32_t>(Graphics::g_TiledResourcesTier),
+        static_cast<uint32_t>(Graphics::g_SamplerFeedbackTier));
 
-    g_bUnalignedBlockTexturesSupported = QueryUnalignedBlockTexturesSupported(g_Device);
-    Utility::Printf("D3D12 UnalignedBlockTexturesSupported: %s\n", g_bUnalignedBlockTexturesSupported ? "true" : "false");
+    Graphics::g_bUnalignedBlockTexturesSupported = Graphics::QueryUnalignedBlockTexturesSupported(Graphics::g_Device);
+    Utility::Printf("D3D12 UnalignedBlockTexturesSupported: %s\n", Graphics::g_bUnalignedBlockTexturesSupported ? "true" : "false");
 
-    GpuMemory::Initialize(g_Device, pAdapter.Get());
+    Graphics::g_DeviceCaps = Graphics::ProbeDeviceCaps(Graphics::g_Device, pAdapter.Get(), bakerMode);
+    Utility::Printf("DeviceCaps: Tier=%s, HighestSM=0x%X, BindingTier=%u, TiledTier=%u, FeedbackTier=%u, MeshShader=%s, Int64Atomic=%s, UMA=%s, TBDR=%s\n",
+        Graphics::FeatureTierToString(Graphics::g_DeviceCaps.Tier),
+        static_cast<uint32_t>(Graphics::g_DeviceCaps.HighestShaderModel),
+        static_cast<uint32_t>(Graphics::g_DeviceCaps.ResourceBindingTier),
+        static_cast<uint32_t>(Graphics::g_DeviceCaps.TiledResourcesTier),
+        static_cast<uint32_t>(Graphics::g_DeviceCaps.SamplerFeedbackTier),
+        Graphics::g_DeviceCaps.MeshShaderSupported ? "true" : "false",
+        Graphics::g_DeviceCaps.Int64AtomicSupported ? "true" : "false",
+        Graphics::g_DeviceCaps.IsUMA ? "true" : "false",
+        Graphics::g_DeviceCaps.IsTileBasedRenderer ? "true" : "false");
 
-    g_CommandManager.Create(g_Device);
+    GpuMemory::Initialize(Graphics::g_Device, pAdapter.Get());
+    Graphics::g_CommandManager.Create(Graphics::g_Device);
+    Graphics::InitializeCommonState();
+    return true;
+}
 
-    // Common state was moved to GraphicsCommon.*
-    InitializeCommonState();
+// Initialize the DirectX resources required to run (windowed runtime).
+void Graphics::Initialize(bool RequireDXRSupport)
+{
+    if (!InitializeDeviceCore(RequireDXRSupport, false, false))
+        return;
 
     Display::Initialize();
 
@@ -544,6 +551,38 @@ void Graphics::Initialize(bool RequireDXRSupport)
     XeGTAO::Initialize();
     // Legacy text/graph UI disabled in favor of ImGui.
     ParticleEffectManager::Initialize(3840, 2160);
+}
+
+// Initialize headless compute/D3D12 context for CLI baking without window or swap-chain dependencies.
+bool Graphics::InitializeHeadless(bool useWarp)
+{
+    return InitializeDeviceCore(false, useWarp, true);
+}
+
+void Graphics::ShutdownHeadless(void)
+{
+    if (g_Device == nullptr)
+        return;
+
+    g_CommandManager.IdleGPU();
+
+    CommandContext::DestroyAllContexts();
+    g_CommandManager.Shutdown();
+    PSO::DestroyAll();
+    RootSignature::DestroyAll();
+    DescriptorAllocator::DestroyAll();
+
+    DestroyCommonState();
+    GpuMemory::Shutdown();
+
+    s_DedicatedVideoMemory = 0;
+    g_DeviceCaps = {};
+    g_bUnalignedBlockTexturesSupported = false;
+    g_TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+    g_SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
+    g_bVirtualTexturingSupported = false;
+    g_Device->Release();
+    g_Device = nullptr;
 }
 
 void Graphics::Shutdown( void )
@@ -580,6 +619,7 @@ void Graphics::Shutdown( void )
 #endif
 
     s_DedicatedVideoMemory = 0;
+    g_DeviceCaps = {};
     g_bUnalignedBlockTexturesSupported = false;
     g_TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
     g_SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;

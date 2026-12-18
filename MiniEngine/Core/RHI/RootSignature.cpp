@@ -118,14 +118,27 @@ void RootSignature::Finalize(const std::wstring& name, D3D12_ROOT_SIGNATURE_FLAG
             HashCode = Utility::HashState( RootParam.DescriptorTable.pDescriptorRanges,
                 RootParam.DescriptorTable.NumDescriptorRanges, HashCode );
 
-            // We keep track of sampler descriptor tables separately from CBV_SRV_UAV descriptor tables
-            if (RootParam.DescriptorTable.pDescriptorRanges->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
-                m_SamplerTableBitMap |= (1 << Param);
-            else
-                m_DescriptorTableBitMap |= (1 << Param);
-
+            bool hasUnboundedRange = false;
             for (UINT TableRange = 0; TableRange < RootParam.DescriptorTable.NumDescriptorRanges; ++TableRange)
-                m_DescriptorTableSize[Param] += RootParam.DescriptorTable.pDescriptorRanges[TableRange].NumDescriptors;
+            {
+                if (RootParam.DescriptorTable.pDescriptorRanges[TableRange].NumDescriptors == UINT_MAX)
+                {
+                    hasUnboundedRange = true;
+                    break;
+                }
+            }
+
+            if (!hasUnboundedRange)
+            {
+                // We keep track of sampler descriptor tables separately from CBV_SRV_UAV descriptor tables
+                if (RootParam.DescriptorTable.pDescriptorRanges->RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
+                    m_SamplerTableBitMap |= (1 << Param);
+                else
+                    m_DescriptorTableBitMap |= (1 << Param);
+
+                for (UINT TableRange = 0; TableRange < RootParam.DescriptorTable.NumDescriptorRanges; ++TableRange)
+                    m_DescriptorTableSize[Param] += RootParam.DescriptorTable.pDescriptorRanges[TableRange].NumDescriptors;
+            }
         }
         else
             HashCode = Utility::HashState( &RootParam, 1, HashCode );

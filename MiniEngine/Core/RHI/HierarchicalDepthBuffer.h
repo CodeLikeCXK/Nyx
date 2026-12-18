@@ -15,7 +15,10 @@ public:
 	{
 		m_SRVHandle.ptr = D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN;
 		for (int i = 0; i < _countof(m_UAVHandle); ++i)
+		{
 			m_UAVHandle[i].ptr = D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN;
+			m_MipSRVHandle[i].ptr = D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN;
+		}
 	}
 
 	// Create a color buffer.  If an address is supplied, memory will not be allocated.
@@ -53,6 +56,7 @@ protected:
 
 	Color m_ClearColor;
 	D3D12_CPU_DESCRIPTOR_HANDLE m_SRVHandle;
+	D3D12_CPU_DESCRIPTOR_HANDLE m_MipSRVHandle[13];
 	D3D12_CPU_DESCRIPTOR_HANDLE m_UAVHandle[13];
 	uint32_t m_NumMipMaps; // number of texture sublevels
 };

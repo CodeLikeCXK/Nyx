@@ -25,8 +25,13 @@ struct InstanceCullConstants
     float4x4 PrevViewProjMatrix;
     uint HasHistory;
     float4 HZBSizeAndInv;
+#ifdef NYX_SM62_BINDLESS
+    uint2 PreviousHZB;
+    uint2 CurrentHZB;
+#else
     DescriptorHandle<Texture2D<float>> PreviousHZB;
     DescriptorHandle<Texture2D<float>> CurrentHZB;
+#endif
 #endif
 };
 
@@ -64,11 +69,19 @@ void computeMain(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     const uint passIndex = 1;
     const float4x4 viewProjMatrix = g_InstanceCull.ViewProjMatrix;
+#ifdef NYX_SM62_BINDLESS
+    Texture2D<float> hzbTexture = GetSm62Tex2DFloat(g_InstanceCull.CurrentHZB.x);
+#else
     Texture2D<float> hzbTexture = g_InstanceCull.CurrentHZB;
+#endif
 #else
     const uint passIndex = 0;
     const float4x4 viewProjMatrix = g_InstanceCull.PrevViewProjMatrix;
+#ifdef NYX_SM62_BINDLESS
+    Texture2D<float> hzbTexture = GetSm62Tex2DFloat(g_InstanceCull.PreviousHZB.x);
+#else
     Texture2D<float> hzbTexture = g_InstanceCull.PreviousHZB;
+#endif
 #endif
 
     bool visible = g_InstanceCull.HasHistory ? EvaluateBoundsVisibility(

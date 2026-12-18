@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright (c) Microsoft. All rights reserved.
 // This code is licensed under the MIT License (MIT).
 // THIS CODE IS PROVIDED *AS IS* WITHOUT WARRANTY OF
@@ -340,7 +340,6 @@ public:
     static void UpdateTimes( void )
     {
         uint32_t FrameIndex = (uint32_t)Graphics::GetFrameCount();
-
         GpuTimeManager::BeginReadBack();
         sm_RootScope.GatherTimes(FrameIndex);
         s_FrameDelta.RecordStat(FrameIndex, GpuTimeManager::GetTime(0));
@@ -350,7 +349,6 @@ public:
         sm_RootScope.SumInclusiveTimes(TotalCpuTime, TotalGpuTime);
         s_TotalCpuTime.RecordStat(FrameIndex, TotalCpuTime);
         s_TotalGpuTime.RecordStat(FrameIndex, TotalGpuTime);
-
     }
 
     static float GetTotalCpuTime(void) { return s_TotalCpuTime.GetAvg(); }
@@ -457,7 +455,10 @@ namespace EngineProfiling
         {
             float cpuTime = NestedTimingTree::GetTotalCpuTime();
             float gpuTime = NestedTimingTree::GetTotalGpuTime();
-            float frameRate = 1.0f / NestedTimingTree::GetFrameDelta();
+            float frameDelta = NestedTimingTree::GetFrameDelta();
+            if (frameDelta <= 1e-6f)
+                frameDelta = Graphics::GetFrameTime();
+            float frameRate = (frameDelta > 1e-6f) ? std::min(9999.0f, 1.0f / frameDelta) : 0.0f;
 
             ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
             ImGui::SetNextWindowBgAlpha(0.35f);

@@ -23,10 +23,12 @@ struct OfflineVertexLayout
 	uint32_t TangentOffset = 0u;
 	uint32_t Uv0Offset = 0u;
 	uint32_t Uv1Offset = 0u;
+	uint32_t LmUvOffset = 0u;
 	uint32_t ExpectedMinStride = 24u;
 	bool HasTangent = false;
 	bool HasUv0 = false;
 	bool HasUv1 = false;
+	bool HasLmUv = false;
 };
 
 static OfflineVertexLayout GetOfflineVertexLayout(uint16_t psoFlags)
@@ -53,6 +55,12 @@ static OfflineVertexLayout GetOfflineVertexLayout(uint16_t psoFlags)
 		layout.HasUv1 = true;
 		layout.Uv1Offset = offset;
 		offset += 8u; // float2 TEXCOORD1
+	}
+	if ((psoFlags & PSOFlags::kHasLmUv) != 0u)
+	{
+		layout.HasLmUv = true;
+		layout.LmUvOffset = offset;
+		offset += 8u; // float2 LM_UV
 	}
 
 	layout.ExpectedMinStride = offset;
@@ -133,6 +141,15 @@ static bool VertexAttributesDiffer(const MeshletBuildArgs& buildArgs, uint32_t a
 			reinterpret_cast<const float*>(va + layout.Uv1Offset),
 			reinterpret_cast<const float*>(vb + layout.Uv1Offset),
 			2, 1e-6f))
+			return true;
+	}
+
+	if (layout.HasLmUv)
+	{
+		if (FloatTupleDiffers(
+			reinterpret_cast<const float*>(va + layout.LmUvOffset),
+			reinterpret_cast<const float*>(vb + layout.LmUvOffset),
+			2, 1e-5f))
 			return true;
 	}
 
@@ -684,6 +701,24 @@ void MeshletBuilder::BuildVertexLocksByGroups(
 	}
 }
 
+void MeshletBuilder::BuildVertexLocksWithLmUvSeams(
+	const std::vector<Group>& groups,
+	const std::vector<uint32_t>& groupIds,
+	const std::vector<Meshlet>& current,
+	const std::vector<uint32_t>& posRemap,
+	const std::vector<uint8_t>& lmUvSeamFlags,
+	size_t vertexCount,
+	std::vector<unsigned char>& outVertexLock)
+{
+	BuildVertexLocksByGroups(groups, groupIds, current, posRemap, vertexCount, outVertexLock);
+	const size_t lockCount = std::min(vertexCount, lmUvSeamFlags.size());
+	for (size_t v = 0; v < lockCount; ++v)
+	{
+		if (lmUvSeamFlags[v] != 0u)
+			outVertexLock[v] |= meshopt_SimplifyVertex_Lock;
+	}
+}
+
 bool MeshletBuilder::SimplifyGroup(
 	const MeshletBuildArgs& buildArgs,
 	const Group& g,
@@ -1017,6 +1052,7 @@ GroupPackage MeshletBuilder::SerializeGroup(
 	std::vector<std::array<uint32_t, 3>> encodedMaxOffsets(count);
 	std::vector<std::vector<uint8_t>> encodedUv0(count);
 	std::vector<std::vector<uint8_t>> encodedUv1(count);
+	std::vector<std::vector<uint8_t>> encodedLmUv(count);
 	std::vector<std::vector<uint8_t>> encodedNormals(count);
 
 	uint32_t indicesTotalBytes = 0;
@@ -1092,6 +1128,11 @@ GroupPackage MeshletBuilder::SerializeGroup(
 		{
 			encodeUvChannel(layout.Uv1Offset, m, encodedUv1[i]);
 			meshletAttrBytes += Math::AlignUp(static_cast<uint32_t>(encodedUv1[i].size()), 4u);
+		}
+		if (layout.HasLmUv)
+		{
+			encodeUvChannel(layout.LmUvOffset, m, encodedLmUv[i]);
+			meshletAttrBytes += Math::AlignUp(static_cast<uint32_t>(encodedLmUv[i].size()), 4u);
 		}
 
 		if (layout.HasTangent)
@@ -1187,7 +1228,7 @@ GroupPackage MeshletBuilder::SerializeGroup(
 		std::memcpy(pPositionsCursor, encodedPositions[i].data(), posBytes);
 		pPositionsCursor += Math::AlignUp(static_cast<uint32_t>(posBytes), 4u);
 
-		// Copy compressed attribute blocks in order: [UV0?] [UV1?] [Normal(+Tangent)]
+		// Copy compressed attribute blocks in order: [UV0?] [UV1?] [LM_UV?] [Normal(+Tangent)]
 		if (layout.HasUv0)
 		{
 			std::memcpy(pAttributesCursor, encodedUv0[i].data(), encodedUv0[i].size());
@@ -1197,6 +1238,11 @@ GroupPackage MeshletBuilder::SerializeGroup(
 		{
 			std::memcpy(pAttributesCursor, encodedUv1[i].data(), encodedUv1[i].size());
 			pAttributesCursor += Math::AlignUp(static_cast<uint32_t>(encodedUv1[i].size()), 4u);
+		}
+		if (layout.HasLmUv)
+		{
+			std::memcpy(pAttributesCursor, encodedLmUv[i].data(), encodedLmUv[i].size());
+			pAttributesCursor += Math::AlignUp(static_cast<uint32_t>(encodedLmUv[i].size()), 4u);
 		}
 
 		std::memcpy(pAttributesCursor, encodedNormals[i].data(), encodedNormals[i].size());

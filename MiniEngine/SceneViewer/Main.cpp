@@ -20,6 +20,11 @@
 #include "VirtualShadowMap.h"
 #include "Model.h"
 #include "ModelLoader.h"
+#include "LightingPolicy.h"
+#include "SceneManifest.h"
+#include "VirtualLightmapSystem.h"
+#include "ProbeVolumeSystem.h"
+#include "DeviceCaps.h"
 #include "Display.h"
 #include "LightManager.h"
 #include "IBL.h"
@@ -142,6 +147,7 @@ public:
     virtual void Update( float deltaT ) override;
     virtual void RenderScene( void ) override;
     virtual void RenderUI( class GraphicsContext& ) override;
+    virtual bool IsDone( void ) override;
     PixelSize GetReconstructionRenderSize(PixelSize outputSize) override
     {
         return Reconstruction::PrepareFrame(outputSize, Renderer::IsDiscreteDebugView());
@@ -149,6 +155,8 @@ public:
     TemporalEffects::Mode GetTemporalMode() const override { return Reconstruction::GetStatus().actualMode; }
     void ReloadModel( const std::wstring& filePath, bool useOrbit, uint32_t instanceCount = 1 );
     void QueueModelReload( const std::wstring& filePath, bool useOrbit );
+    void ApplyLightingPolicy();
+    void SyncSunParamsToManifest();
 
 private:
 	Camera m_PrevCamera;
@@ -180,13 +188,31 @@ private:
     Graphics::VideoMemoryPressure m_CachedVideoMemPressure = Graphics::VideoMemoryPressure::Ample;
     std::chrono::steady_clock::time_point m_LastGpuMemSnapshotTime{};
     bool m_HasGpuMemSnapshot = false;
+
+    bool m_PrebuiltOnly = false;
+    std::wstring m_CurrentAssetPath;
+    std::string m_CurrentMiniAssetHash;
+    Renderer::LightingPolicy m_LightingPolicy;
+    Renderer::SceneManifest m_Manifest;
+    Renderer::VirtualLightmapSystem m_VirtualLightmapSystem;
+    Renderer::ProbeVolumeSystem m_ProbeVolumeSystem;
+    bool m_HasManifest = false;
+    Renderer::LightingMode m_LastLoggedLightingMode = Renderer::LightingMode::DynamicFallback;
+    bool m_HasLoggedLightingMode = false;
+    uint32_t m_SmokeFramesTarget = 0;
+    uint32_t m_RenderedFrames = 0;
+    std::chrono::steady_clock::time_point m_SmokeStartTime{};
 };
 
 int wmain(int /*argc*/, wchar_t** /*argv*/)
 {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
     return GameCore::RunApplication(SceneViewer(), L"SceneViewer", GetModuleHandle(nullptr), SW_SHOWDEFAULT);
 }
 
+static const char* kLightingModeLabels[] = { "Baked", "Hybrid", "DynamicFallback" };
+EnumVar g_LightingMode("Viewer/Lighting/Lighting Mode", static_cast<int32_t>(Renderer::LightingMode::Hybrid), 3, kLightingModeLabels);
 BoolVar g_EnableSunLight("Viewer/Lighting/Enable Sun Light", true);
 ExpVar g_SunLightIntensity("Viewer/Lighting/Sun Light Intensity", 12.0f, -5.0f, 20.0f, 0.1f); // unit: lx
 NumVar g_SunColorTemperatureK("Viewer/Lighting/Sun Color Temperature (K)", 5600.0f, 2000.0f, 12000.0f, 100.0f);
@@ -215,6 +241,12 @@ DynamicEnumVar g_GltfSet("Application/GLTF", ChangeGltfSet);
 std::vector<std::wstring> g_GltfFiles;
 static bool g_ForceRebuild = false;
 static SceneViewer* g_SceneViewer = nullptr;
+
+CallbackTrigger g_SyncSunToManifest("Viewer/Lighting/Sync Sun To Manifest", [](void*)
+{
+    if (g_SceneViewer != nullptr)
+        g_SceneViewer->SyncSunParamsToManifest();
+});
 
 void ChangeIBLSet(EngineVar::ActionType)
 {
@@ -419,11 +451,97 @@ void LoadGltfFiles()
     Utility::Printf("Found %u glTF files under Assets\n", (uint32_t)g_GltfFiles.size());
 }
 
+void SceneViewer::SyncSunParamsToManifest()
+{
+    if (!m_HasManifest)
+        return;
+
+    Vector3 dir = m_Manifest.BakedSunDirection;
+    const float lenSq = static_cast<float>(LengthSquare(dir));
+    if (lenSq <= 1e-8f)
+        return;
+    dir = dir * (1.0f / std::sqrt(lenSq));
+    if (static_cast<float>(dir.GetY()) < 0.0f)
+        dir = -dir;
+
+    const float sinPhi = std::clamp(static_cast<float>(dir.GetY()), 0.0f, 1.0f);
+    const float inclination = std::clamp(std::asinf(sinPhi) / (3.14159265f * 0.5f), 0.0f, 1.0f);
+    const float orientation = std::atan2f(static_cast<float>(dir.GetZ()), static_cast<float>(dir.GetX()));
+
+    g_SunOrientation = orientation;
+    g_SunInclination = inclination;
+    g_SunAngularDiameter = m_Manifest.BakedSunAngularDiameter;
+    m_HasLoggedLightingMode = false;
+}
+
+void SceneViewer::ApplyLightingPolicy()
+{
+    const float sunOrientation = g_SunOrientation;
+    const float sunInclination = g_SunInclination;
+    const float costheta = cosf(sunOrientation);
+    const float sintheta = sinf(sunOrientation);
+    const float cosphi = cosf(sunInclination * 3.14159f * 0.5f);
+    const float sinphi = sinf(sunInclination * 3.14159f * 0.5f);
+
+    Renderer::DirectionalSunParams sunParams;
+    sunParams.Direction = Normalize(Vector3(costheta * cosphi, sinphi, sintheta * cosphi));
+    sunParams.Color = ColorTemperatureToLinearRec709(g_SunColorTemperatureK);
+    sunParams.Intensity = g_SunLightIntensity;
+    sunParams.AngularDiameterDeg = g_SunAngularDiameter;
+
+    const int32_t selectedIdx = std::clamp(static_cast<int32_t>(g_LightingMode), 0, 2);
+    m_LightingPolicy.SetMode(static_cast<Renderer::LightingMode>(selectedIdx));
+
+    const Renderer::LightingMode effectiveMode = m_LightingPolicy.ResolveMode(
+        Graphics::GetDeviceCaps(),
+        m_HasManifest ? &m_Manifest : nullptr,
+        sunParams,
+        m_CurrentMiniAssetHash);
+
+    if (!m_HasLoggedLightingMode || m_LastLoggedLightingMode != effectiveMode)
+    {
+        m_HasLoggedLightingMode = true;
+        m_LastLoggedLightingMode = effectiveMode;
+        Renderer::ConfigureBackends(Graphics::GetDeviceCaps(), m_LightingPolicy);
+        Utility::Printf(
+            "LightingPolicy: requested=%s effective=%s%s%s\n",
+            Renderer::LightingModeToString(m_LightingPolicy.GetRequestedMode()),
+            Renderer::LightingModeToString(effectiveMode),
+            m_LightingPolicy.FallbackReason.empty() ? "" : " reason=",
+            m_LightingPolicy.FallbackReason.c_str());
+    }
+
+    Renderer::SetActiveBakedGiSystems(
+        m_VirtualLightmapSystem.IsLoaded() ? &m_VirtualLightmapSystem : nullptr,
+        m_ProbeVolumeSystem.IsLoaded() ? &m_ProbeVolumeSystem : nullptr,
+        &m_LightingPolicy);
+
+    if (m_LightingPolicy.RequiresPsoRebuild())
+    {
+        m_LightingPolicy.ClearPsoRebuildFlag();
+    }
+}
+
 void SceneViewer::ReloadModel(const std::wstring& filePath, bool useOrbit, uint32_t instanceCount)
 {
-    GraphicsContext& resetContext = GraphicsContext::Begin(L"Reset VSM");
-    Renderer::VirtualShadowMap::Reset(resetContext);
-    resetContext.Finish(true);
+    const std::wstring miniPath = Utility::RemoveExtension(filePath) + L".mini";
+    if (m_PrebuiltOnly)
+    {
+        std::error_code ec;
+        if (!std::filesystem::exists(miniPath, ec))
+        {
+            Utility::Printf("Error: -prebuiltOnly set but prebuilt .mini cache is missing: %ws\n", miniPath.c_str());
+            return;
+        }
+    }
+
+    if (Graphics::GetDeviceCaps().Tier != Graphics::FeatureTier::Compatibility &&
+        Graphics::GetDeviceCaps().MeshShaderSupported)
+    {
+        GraphicsContext& resetContext = GraphicsContext::Begin(L"Reset VSM");
+        Renderer::VirtualShadowMap::Reset(resetContext);
+        resetContext.Finish(true);
+    }
 
     // Release the streaming handle before LoadModel can rebuild the same cache.
     if (ModelInstanceManager::GetNumModelInstances() > 0)
@@ -433,12 +551,33 @@ void SceneViewer::ReloadModel(const std::wstring& filePath, bool useOrbit, uint3
     m_HasGpuMemSnapshot = false;
     PostEffects::ResetExposureAdaptation();
     TemporalEffects::InvalidateHistory(TemporalEffects::ResetReason::SceneReloaded);
-    auto model = Renderer::LoadModel(filePath, g_ForceRebuild);
+    const bool forceRebuild = m_PrebuiltOnly ? false : g_ForceRebuild;
+    auto model = Renderer::LoadModel(filePath, forceRebuild);
     if (model == nullptr)
     {
         Utility::Printf("Error: Failed to load model %ws\n", filePath.c_str());
         return;
     }
+
+    m_CurrentAssetPath = filePath;
+    m_CurrentMiniAssetHash = Renderer::SceneManifest::ComputeFileQuickHash(miniPath);
+    const std::wstring manifestPath = Renderer::SceneManifest::GetDefaultManifestPathForAsset(filePath);
+    m_HasManifest = m_Manifest.LoadFromJson(manifestPath);
+    Renderer::SetActiveBakedGiSystems(nullptr, nullptr, &m_LightingPolicy);
+    m_VirtualLightmapSystem.Shutdown();
+    m_ProbeVolumeSystem.Shutdown();
+    if (m_HasManifest)
+    {
+        SyncSunParamsToManifest();
+        const std::wstring vlmPath = Utility::RemoveExtension(filePath) + L".vlm.nyxvt";
+        const std::wstring probePath = Utility::RemoveExtension(filePath) + L".probes.bin";
+        if (std::filesystem::exists(vlmPath))
+            m_VirtualLightmapSystem.LoadBakedLightArchive(vlmPath, m_Manifest);
+        if (std::filesystem::exists(probePath))
+            m_ProbeVolumeSystem.LoadProbeArchive(probePath);
+    }
+    m_HasLoggedLightingMode = false;
+    ApplyLightingPolicy();
 
     if (!ModelInstanceManager::Initialize(model, instanceCount))
     {
@@ -490,17 +629,26 @@ void SceneViewer::Startup( void )
     // Setup your data
 
     EnsureSceneViewerResourceRoot();
+    {
+        // Keep runtime on-demand texture encoding on parallel CPU so a D3D11 TDR cannot reset the D3D12 device.
+        TextureCompressPolicy runtimeTexPolicy;
+        runtimeTexPolicy.EncoderMode = TextureBcEncoderMode::CpuOnly;
+        runtimeTexPolicy.Quality = TextureBcQuality::Fast;
+        SetTextureCompressPolicy(runtimeTexPolicy);
+    }
     Reconstruction::Initialize();
 
+    const bool isCompatibility = (Graphics::GetDeviceCaps().Tier == Graphics::FeatureTier::Compatibility);
     MotionBlur::Enable = false;
-    TemporalEffects::EnableTAA = true;
-    XeGTAO::Enable = true;
+    TemporalEffects::EnableTAA = !isCompatibility;
+    XeGTAO::Enable = !isCompatibility;
     PostEffects::BloomEnable = true;
     PostEffects::EnableAdaptation = true;
 
     g_SceneViewer = this;
     
     Renderer::Initialize();
+    ApplyLightingPolicy();
 
     LoadIBLHDRITextures();
 
@@ -525,12 +673,35 @@ void SceneViewer::Startup( void )
     else
         g_ForceRebuild = false;
 
+    uint32_t prebuiltOnlyValue = 0;
+    if (CommandLineArgs::GetInteger(L"prebuiltOnly", prebuiltOnlyValue))
+        m_PrebuiltOnly = prebuiltOnlyValue != 0;
+
+    std::wstring lightingModeArg;
+    if (CommandLineArgs::GetString(L"lightingMode", lightingModeArg))
+    {
+        Renderer::LightingMode parsedMode = Renderer::LightingMode::Hybrid;
+        if (Renderer::TryParseLightingMode(lightingModeArg, parsedMode))
+        {
+            g_LightingMode = static_cast<int32_t>(parsedMode);
+            m_LightingPolicy.SetMode(parsedMode);
+        }
+    }
+
     uint32_t instanceCount = 1;
     if (CommandLineArgs::GetInteger(L"instances", instanceCount))
         instanceCount = std::clamp(instanceCount, 1u, 1000000u);
 
     if (CommandLineArgs::GetString(L"dumpGpuMem", m_AutoDumpGpuMemPath) && !m_AutoDumpGpuMemPath.empty())
         m_AutoDumpGpuMemDelayFrames = 10;
+
+    uint32_t smokeFrames = 0;
+    if (CommandLineArgs::GetInteger(L"smokeFrames", smokeFrames) && smokeFrames > 0u)
+    {
+        m_SmokeFramesTarget = smokeFrames;
+        m_RenderedFrames = 0;
+        m_SmokeStartTime = std::chrono::steady_clock::now();
+    }
 
     if (CommandLineArgs::GetString(L"model", gltfFileName))
         ReloadModel(gltfFileName, false, instanceCount);
@@ -540,6 +711,9 @@ void SceneViewer::Startup( void )
 
 void SceneViewer::Cleanup( void )
 {
+    Renderer::SetActiveBakedGiSystems(nullptr, nullptr, nullptr);
+    m_VirtualLightmapSystem.Shutdown();
+    m_ProbeVolumeSystem.Shutdown();
     Reconstruction::Shutdown();
     // Free up resources in an orderly fashion
 	ModelInstanceManager::Cleanup();
@@ -700,6 +874,7 @@ void SceneViewer::RenderScene( void )
     // Rendering something
     if (ModelInstanceManager::GetNumModelInstances() > 0)
     {
+        ApplyLightingPolicy();
         IBL::Precompute(gfxContext);
         
          // Update global constants
@@ -719,44 +894,54 @@ void SceneViewer::RenderScene( void )
         uint32_t tileCountX = Math::DivideByMultiple(g_SceneColorBuffer.GetWidth(), Lighting::LightGridDim);
         uint32_t tileCountY = Math::DivideByMultiple(g_SceneColorBuffer.GetHeight(), Lighting::LightGridDim);
 
+        const bool useVsm =
+            Graphics::GetDeviceCaps().Tier != Graphics::FeatureTier::Compatibility &&
+            Graphics::GetDeviceCaps().MeshShaderSupported;
         const bool enableSunLight = g_EnableSunLight;
         Renderer::FrameConstants frameConstants;
-        frameConstants.EnableSunVsmSampling = (enableSunLight && g_EnableSunVsmSampling) ? 1u : 0u;
+        frameConstants.EnableSunVsmSampling = (useVsm && enableSunLight && g_EnableSunVsmSampling) ? 1u : 0u;
         TextureStreaming::UpdateSceneStreaming(gfxContext);
-        Renderer::VirtualShadowMap::BeginFrame();
+        if (useVsm)
+        {
+            Renderer::VirtualShadowMap::BeginFrame();
 
-        Renderer::VirtualShadowMap::DirectionalVsmClipmapDesc vsmClipmapDesc;
-        vsmClipmapDesc.WorldToLightRotation = Transpose(Matrix3(sunRight, sunUp, SunDirection));
-        vsmClipmapDesc.OriginWS = m_Camera.GetPosition();
-        vsmClipmapDesc.FirstLevelExtent = kSunVsmFirstLevelExtent;
-        vsmClipmapDesc.LevelCount = Renderer::VirtualShadowMap::kMaxDirectionalClipmapLevels;
-        vsmClipmapDesc.LightAngularRadiusTan = std::tanf(
-            0.5f * g_SunAngularDiameter * DirectX::XM_PI / 180.0f);
-        vsmClipmapDesc.StableShadowMapId = kSunStableShadowMapId;
-        if (!m_HasSunVsmAddressGeneration || sunOrientation != m_PreviousSunOrientation ||
-            sunInclination != m_PreviousSunInclination)
-        {
-            ++m_SunVsmAddressGeneration;
-            m_PreviousSunOrientation = sunOrientation;
-            m_PreviousSunInclination = sunInclination;
-            m_HasSunVsmAddressGeneration = true;
-        }
-        vsmClipmapDesc.AddressGeneration = m_SunVsmAddressGeneration;
-        frameConstants.SunVsmClipmapId = Renderer::VirtualShadowMap::AddDirectionalClipmap(vsmClipmapDesc, mainView);
-        for (const SceneObjectUpdate& update : ModelInstanceManager::GetSceneObjectUpdates())
-        {
-            Renderer::VirtualShadowMap::QueueInvalidationBounds(update.PreviousBoundsWS);
-            if (!DirectX::XMVector3Equal(update.PreviousBoundsWS.GetMin(), update.CurrentBoundsWS.GetMin()) ||
-                !DirectX::XMVector3Equal(update.PreviousBoundsWS.GetMax(), update.CurrentBoundsWS.GetMax()))
+            Renderer::VirtualShadowMap::DirectionalVsmClipmapDesc vsmClipmapDesc;
+            vsmClipmapDesc.WorldToLightRotation = Transpose(Matrix3(sunRight, sunUp, SunDirection));
+            vsmClipmapDesc.OriginWS = m_Camera.GetPosition();
+            vsmClipmapDesc.FirstLevelExtent = kSunVsmFirstLevelExtent;
+            vsmClipmapDesc.LevelCount = Renderer::VirtualShadowMap::kMaxDirectionalClipmapLevels;
+            vsmClipmapDesc.LightAngularRadiusTan = std::tanf(
+                0.5f * g_SunAngularDiameter * DirectX::XM_PI / 180.0f);
+            vsmClipmapDesc.StableShadowMapId = kSunStableShadowMapId;
+            if (!m_HasSunVsmAddressGeneration || sunOrientation != m_PreviousSunOrientation ||
+                sunInclination != m_PreviousSunInclination)
             {
-                Renderer::VirtualShadowMap::QueueInvalidationBounds(update.CurrentBoundsWS);
+                ++m_SunVsmAddressGeneration;
+                m_PreviousSunOrientation = sunOrientation;
+                m_PreviousSunInclination = sunInclination;
+                m_HasSunVsmAddressGeneration = true;
+            }
+            vsmClipmapDesc.AddressGeneration = m_SunVsmAddressGeneration;
+            frameConstants.SunVsmClipmapId = Renderer::VirtualShadowMap::AddDirectionalClipmap(vsmClipmapDesc, mainView);
+            for (const SceneObjectUpdate& update : ModelInstanceManager::GetSceneObjectUpdates())
+            {
+                Renderer::VirtualShadowMap::QueueInvalidationBounds(update.PreviousBoundsWS);
+                if (!DirectX::XMVector3Equal(update.PreviousBoundsWS.GetMin(), update.CurrentBoundsWS.GetMin()) ||
+                    !DirectX::XMVector3Equal(update.PreviousBoundsWS.GetMax(), update.CurrentBoundsWS.GetMax()))
+                {
+                    Renderer::VirtualShadowMap::QueueInvalidationBounds(update.CurrentBoundsWS);
+                }
+            }
+            if (g_InvalidateSunVsmCache &&
+                frameConstants.SunVsmClipmapId != Renderer::VirtualShadowMap::kInvalidViewId)
+            {
+                Renderer::VirtualShadowMap::MarkClipmapDirty(frameConstants.SunVsmClipmapId);
+                g_InvalidateSunVsmCache = false;
             }
         }
-        if (g_InvalidateSunVsmCache &&
-            frameConstants.SunVsmClipmapId != Renderer::VirtualShadowMap::kInvalidViewId)
+        else
         {
-            Renderer::VirtualShadowMap::MarkClipmapDirty(frameConstants.SunVsmClipmapId);
-            g_InvalidateSunVsmCache = false;
+            frameConstants.SunVsmClipmapId = Renderer::VirtualShadowMap::kInvalidViewId;
         }
         frameConstants.SunDirection = SunDirection;
         frameConstants.SunIntensity = enableSunLight
@@ -799,22 +984,37 @@ void SceneViewer::RenderScene( void )
 
             Renderer::RenderVisibility(gfxContext, mainView, frameConstants);
 
-            Renderer::VirtualShadowMap::MarkRequestedPages(gfxContext, mainView);
-            Renderer::VirtualShadowMap::AllocateRequestedPages(gfxContext);
-            Renderer::VirtualShadowMap::BuildPhysicalPageRenderData(gfxContext);
+            if (useVsm)
+            {
+                Renderer::VirtualShadowMap::MarkRequestedPages(gfxContext, mainView);
+                Renderer::VirtualShadowMap::AllocateRequestedPages(gfxContext);
+                Renderer::VirtualShadowMap::BuildPhysicalPageRenderData(gfxContext);
+            }
 
             Renderer::ResolveVBufferToGBuffer(gfxContext, mainView, frameConstants);
 
-            Renderer::VirtualShadowMap::RenderDirectionalPhysicalPagesDepth(gfxContext, frameConstants);
-
-            TextureStreaming::ResolveSceneFeedbackCapture(gfxContext);
+            if (useVsm)
+            {
+                Renderer::VirtualShadowMap::RenderDirectionalPhysicalPagesDepth(gfxContext, frameConstants);
+            }
+            else if (Renderer::IShadowBackend* shadowBackend = Renderer::GetShadowBackend())
+            {
+                Renderer::DirectionalSunParams sunParams;
+                sunParams.Direction = SunDirection;
+                sunParams.Color = ColorTemperatureToLinearRec709(g_SunColorTemperatureK);
+                sunParams.Intensity = g_SunLightIntensity;
+                sunParams.AngularDiameterDeg = g_SunAngularDiameter;
+                shadowBackend->PrepareShadowViews(gfxContext, mainView, sunParams);
+                shadowBackend->RenderShadows(gfxContext, frameConstants);
+            }
 
             XeGTAO::Render(gfxContext, viewConstants.ProjMatrix);
 
             Lighting::RenderDeferredLighting(gfxContext, mainView, frameConstants);
 
-            Renderer::DrawSkybox(gfxContext, mainView, frameConstants);
+            TextureStreaming::ResolveSceneFeedbackCapture(gfxContext);
 
+            Renderer::DrawSkybox(gfxContext, mainView, frameConstants);
         }
     }
 
@@ -871,6 +1071,34 @@ void SceneViewer::RenderScene( void )
             m_AutoDumpGpuMemPath.clear();
         }
     }
+
+    ++m_RenderedFrames;
+    if (m_SmokeFramesTarget > 0u && m_RenderedFrames == m_SmokeFramesTarget)
+    {
+        const auto elapsedMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - m_SmokeStartTime).count();
+        const double avgMs = elapsedMs / static_cast<double>(m_RenderedFrames);
+        const Graphics::DeviceCaps& caps = Graphics::GetDeviceCaps();
+        const FrameResolution& frameRes = Display::GetFrameResolution();
+        Utility::Printf(
+            "[SceneViewer Smoke] tier=%s sm=0x%X mode=%s render=%ux%u output=%ux%u frames=%u avgMs=%.2f\n",
+            Graphics::FeatureTierToString(caps.Tier),
+            static_cast<unsigned>(caps.HighestShaderModel),
+            Renderer::LightingModeToString(m_LightingPolicy.GetEffectiveMode()),
+            frameRes.renderSize.width,
+            frameRes.renderSize.height,
+            frameRes.outputSize.width,
+            frameRes.outputSize.height,
+            m_RenderedFrames,
+            avgMs);
+    }
+}
+
+bool SceneViewer::IsDone( void )
+{
+    if (m_SmokeFramesTarget > 0u && m_RenderedFrames >= m_SmokeFramesTarget)
+        return true;
+    return GameCore::IGameApp::IsDone();
 }
 
 void SceneViewer::RenderUI( GraphicsContext& context )
@@ -1211,6 +1439,20 @@ void SceneViewer::RenderUI( GraphicsContext& context )
                 ImGui::EndTable();
             }
             ImGui::PopStyleVar();
+
+            const FrameResolution& res = Display::GetFrameResolution();
+            const uint32_t probeCount = (m_ProbeVolumeSystem.IsLoaded() && m_ProbeVolumeSystem.GetIrradianceGrid())
+                ? m_ProbeVolumeSystem.GetIrradianceGrid()->GetProbeCount()
+                : 0u;
+            ImGui::Separator();
+            ImGui::TextColored(mutedColor, "GI: %s | VLM: %s | SH9: %u | %ux%u -> %ux%u",
+                Renderer::LightingModeToString(m_LightingPolicy.GetEffectiveMode()),
+                m_VirtualLightmapSystem.IsLoaded() ? "ready" : "none",
+                probeCount,
+                res.renderSize.width, res.renderSize.height,
+                res.outputSize.width, res.outputSize.height);
+            if (!m_LightingPolicy.FallbackReason.empty())
+                ImGui::TextColored(warnColor, "Fallback: %s", m_LightingPolicy.FallbackReason.c_str());
         }
         ImGui::End();
     }

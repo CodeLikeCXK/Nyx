@@ -29,6 +29,30 @@ enum TexConversionFlags
     kFloat32HDR = 128,
 };
 
+enum class TextureBcEncoderMode : uint8_t
+{
+    Auto = 0,
+    GpuOnly,
+    CpuOnly
+};
+
+enum class TextureBcQuality : uint8_t
+{
+    Fast = 0,
+    Default = 1,
+    High = 2
+};
+
+struct TextureCompressPolicy
+{
+    TextureBcEncoderMode EncoderMode = TextureBcEncoderMode::Auto;
+    TextureBcQuality Quality = TextureBcQuality::Fast;
+    uint32_t GpuTileChunkDim = 512u;
+};
+
+void SetTextureCompressPolicy(const TextureCompressPolicy& policy);
+TextureCompressPolicy GetTextureCompressPolicy();
+
 inline uint8_t TextureOptions(bool sRGB, bool hasAlpha=false, bool invertY=false)
 {
     return kDefaultBC | kQualityBC | (sRGB ? kSRGB : 0) |
@@ -59,7 +83,7 @@ bool CompileTextureToNyxVt(
 
 // Build or validate a scene-wide .nyxvt container (one .nyxvt per .mini scene) containing all
 // referenced material textures at their original logical dimensions as BC7 mip chains.
-// Automatically rebuilds when missing, version-mismatched, or when any source file/flags changed.
+// Automatically rebuilds when missing, version-matched, or when any source file/flags changed.
 bool CompileSceneTexturesToNyxVt(
     const std::wstring& nyxvtFile,
     const std::wstring& basePath,
@@ -67,3 +91,30 @@ bool CompileSceneTexturesToNyxVt(
     const std::vector<uint8_t>& textureOptions,
     bool forceRebuild = false,
     bool enableLz4 = true);
+
+struct VlmTileEncodeInput
+{
+    uint32_t Width = 0;
+    uint32_t Height = 0;
+    std::vector<float> Layer0IrradianceRGBA32F;
+    std::vector<uint8_t> Layer1DirSunVisRGBA8;
+    const float* Layer0Ptr = nullptr;
+    const uint8_t* Layer1Ptr = nullptr;
+    bool ParallelCpuFallback = true;
+    TextureBcQuality Quality = TextureBcQuality::Fast;
+};
+
+struct VlmEncodedMipChain
+{
+    uint32_t Width = 0;
+    uint32_t Height = 0;
+    std::vector<std::vector<uint8_t>> Layer0Bc6hMips;
+    std::vector<std::vector<uint8_t>> Layer1Bc7Mips;
+    std::vector<uint32_t> RowPitches0;
+    std::vector<uint32_t> RowPitches1;
+};
+
+bool EncodeVlmTilesBc6hBc7(
+    const VlmTileEncodeInput& input,
+    VlmEncodedMipChain& outEncoded,
+    std::string* outError = nullptr);

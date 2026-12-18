@@ -1,12 +1,17 @@
 #include "pch.h"
 #include "Reconstruction.h"
+#include "SpatialUpscalerBackend.h"
 #include "DlssBackend.h"
+#include "DeviceCaps.h"
 #include "BufferManager.h"
 #include "CommandContext.h"
+#include "EngineTuning.h"
 #include "PostEffects.h"
+#include "Util/CommandLineArg.h"
 #include "imgui.h"
 #include "CompiledShaders/ReconstructionFallbackCS.h"
 #include "CompiledShaders/ReconstructionDiagnosticsCS.h"
+#include <algorithm>
 #include <array>
 #include <cmath>
 
@@ -14,17 +19,19 @@ namespace Reconstruction
 {
     using namespace Graphics;
     using TemporalEffects::Mode;
+
+    NumVar g_ToasterRenderScale("Graphics/Toaster Render Scale", 0.45f, 0.25f, 1.0f, 0.05f);
     namespace
     {
         std::unique_ptr<DlssBackend::Context> s_Backend;
+        SpatialUpscalerBackend s_SpatialUpscaler;
         ReconstructionSettings s_Settings;
         Status s_Status;
         PixelSize s_Output = {}, s_Render = {};
         std::array<PixelSize, 7> s_SupportedSizes = {};
+        float s_LastToasterScale = -1.0f;
         bool s_Dirty = true;
         bool s_Failed = false;
-        RootSignature s_FallbackRoot;
-        ComputePSO s_FallbackPSO(L"Reconstruction: Spatial Fallback");
         RootSignature s_DiagnosticsRoot;
         ComputePSO s_DiagnosticsPSO(L"Reconstruction: Diagnostics");
         ColorBuffer s_DiagnosticsBuffer;
@@ -42,15 +49,20 @@ namespace Reconstruction
         void SpatialFallback()
         {
             auto& context = ComputeContext::Begin(L"Reconstruction Spatial Fallback");
-            context.SetRootSignature(s_FallbackRoot);
-            context.SetPipelineState(s_FallbackPSO);
-            context.TransitionResource(g_SceneColorBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            context.TransitionResource(g_ReconstructionOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            context.SetDynamicDescriptor(0, 0, g_SceneColorBuffer.GetSRV());
-            context.SetDynamicDescriptor(1, 0, g_ReconstructionOutput.GetUAV());
-            context.Dispatch2D(g_ReconstructionOutput.GetWidth(), g_ReconstructionOutput.GetHeight());
+            s_SpatialUpscaler.UpscaleAndSharpen(context, g_SceneColorBuffer, g_ReconstructionOutput);
             context.Finish();
         }
+    }
+
+    UpscalerBackendKind SelectUpscalerByCaps(const Graphics::DeviceCaps& caps)
+    {
+        if (caps.Tier == Graphics::FeatureTier::Compatibility || caps.Tier == Graphics::FeatureTier::Baker)
+            return UpscalerBackendKind::Spatial;
+
+        if (s_Backend && s_Backend->GetStatus().available)
+            return UpscalerBackendKind::DLSS;
+
+        return UpscalerBackendKind::TAA;
     }
 
     void Initialize()
@@ -58,20 +70,17 @@ namespace Reconstruction
         if (s_Backend)
             return;
         s_Backend = std::make_unique<DlssBackend::Context>();
+        s_SpatialUpscaler.Initialize();
         s_Settings = {};
         s_Status = {};
         s_Dirty = true;
+        s_LastToasterScale = -1.0f;
+        float cliScale = 0.0f;
+        if (CommandLineArgs::GetFloat(L"renderScale", cliScale) && cliScale > 0.0f)
+            g_ToasterRenderScale = std::clamp(cliScale, 0.25f, 1.0f);
         s_Failed = false;
         s_Output = s_Render = {};
         s_SupportedSizes = {};
-        s_FallbackRoot.Reset(2, 1);
-        s_FallbackRoot[0].InitAsDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 1);
-        s_FallbackRoot[1].InitAsDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 1);
-        s_FallbackRoot.InitStaticSampler(0, SamplerLinearClampDesc);
-        s_FallbackRoot.Finalize(L"Reconstruction Spatial Fallback");
-        s_FallbackPSO.SetRootSignature(s_FallbackRoot);
-        s_FallbackPSO.SetComputeShader(g_pReconstructionFallbackCS, sizeof(g_pReconstructionFallbackCS));
-        s_FallbackPSO.Finalize();
         s_DiagnosticsRoot.Reset(3, 0);
         s_DiagnosticsRoot[0].InitAsConstants(0, 8);
         s_DiagnosticsRoot[1].InitAsDescriptorRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 2);
@@ -87,6 +96,7 @@ namespace Reconstruction
 
     void Shutdown()
     {
+        s_SpatialUpscaler.Shutdown();
         if (s_Backend)
             s_Backend->Shutdown();
         s_Backend.reset();
@@ -130,6 +140,45 @@ namespace Reconstruction
             s_Dirty = true;
             TemporalEffects::InvalidateHistory(TemporalEffects::ResetReason::DebugViewChanged);
         }
+
+        const Graphics::DeviceCaps& caps = Graphics::GetDeviceCaps();
+        if (SelectUpscalerByCaps(caps) == UpscalerBackendKind::Spatial)
+        {
+            const float reqScale = std::clamp(static_cast<float>(g_ToasterRenderScale), 0.25f, 1.0f);
+            if (reqScale != s_LastToasterScale)
+            {
+                s_LastToasterScale = reqScale;
+                s_Dirty = true;
+            }
+
+            s_Output = output;
+            s_Failed = false;
+            s_Status.reason.clear();
+            s_Status.actualMode = Mode::Off;
+            TemporalEffects::EnableTAA = false;
+            s_Backend->ReleaseFeature();
+
+            if (!nativeDebugView && reqScale < 0.99f && output.IsValid())
+            {
+                uint32_t rw = std::max(320u, static_cast<uint32_t>(std::round(output.width * reqScale)) & ~1u);
+                uint32_t rh = std::max(180u, static_cast<uint32_t>(std::round(output.height * reqScale)) & ~1u);
+                if (reqScale <= 0.50f && rh > 720u)
+                {
+                    rh = 720u;
+                    rw = std::max(320u, static_cast<uint32_t>(std::round(static_cast<double>(output.width) * 720.0 / output.height)) & ~1u);
+                }
+                s_Render = { rw, rh };
+                s_Status.spatialFallback = true;
+                s_Dirty = false;
+                return s_Render;
+            }
+
+            s_Render = {};
+            s_Status.spatialFallback = false;
+            s_Dirty = false;
+            return {};
+        }
+
         const Mode effectiveMode = nativeDebugView ? Mode::Off : s_Settings.mode;
         if (s_Dirty || output != s_Output)
         {
@@ -162,6 +211,11 @@ namespace Reconstruction
 
     void Render(bool hasScene)
     {
+        if (s_Status.spatialFallback && g_ReconstructionOutput.GetResource() != nullptr)
+        {
+            SpatialFallback();
+            return;
+        }
         if (!s_Backend || s_Status.actualMode < Mode::DLAA)
             return;
         if (!hasScene)

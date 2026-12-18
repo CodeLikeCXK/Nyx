@@ -16,19 +16,16 @@ uint3 LoadAndUnpackTriangle(ByteAddressBuffer geometryChunksBuffer, uint indexBy
     // This is the bit distance from alignedOffset to the desired data
     uint bitShift = (byteOffset & 3u) * 8;
 
-    // Read two uints at once (8 bytes)
-    // This ensures that even if 3 bytes cross a uint boundary, they are in these 64 bits
+    // Read two uints at once (8 bytes) so 3 bytes crossing a uint boundary are resolved in pure 32-bit math (SM 6.2 safe).
     uint2 raw = geometryChunksBuffer.Load2(alignedOffset);
-
-    uint64_t data64 = (uint64_t(raw.y) << 32) | uint64_t(raw.x);
-
-    // Shift the desired data down to the lowest bits
-    data64 >>= bitShift;
+    uint packed = (bitShift == 0u)
+        ? raw.x
+        : ((raw.x >> bitShift) | (raw.y << (32u - bitShift)));
 
     // Unpack (3 x 8 bits)
-    uint i0 = uint(data64 & 0xFF);
-    uint i1 = uint((data64 >> 8) & 0xFF);
-    uint i2 = uint((data64 >> 16) & 0xFF);
+    uint i0 = packed & 0xFFu;
+    uint i1 = (packed >> 8u) & 0xFFu;
+    uint i2 = (packed >> 16u) & 0xFFu;
 
     return uint3(i0, i1, i2);
 }
@@ -89,9 +86,11 @@ struct MeshletAttributeLayout
 {
     uint uv0ByteOffset;
     uint uv1ByteOffset;
+    uint lmUvByteOffset;
     uint normalByteOffset;
     CompressedUvHeader uv0Header;
     CompressedUvHeader uv1Header;
+    CompressedUvHeader lmUvHeader;
 };
 
 MeshletAttributeLayout LoadMeshletAttributeLayout(
@@ -103,9 +102,11 @@ MeshletAttributeLayout LoadMeshletAttributeLayout(
     MeshletAttributeLayout layout;
     layout.uv0ByteOffset = 0u;
     layout.uv1ByteOffset = 0u;
+    layout.lmUvByteOffset = 0u;
     layout.normalByteOffset = 0u;
     layout.uv0Header = MakeEmptyCompressedUvHeader();
     layout.uv1Header = MakeEmptyCompressedUvHeader();
+    layout.lmUvHeader = MakeEmptyCompressedUvHeader();
 
     uint cursor = attributeByteOffset;
     if ((psoFlags & PSO_HAS_UV0) != 0u)
@@ -122,6 +123,13 @@ MeshletAttributeLayout LoadMeshletAttributeLayout(
         cursor += GetCompressedUvBlockAlignedBytes(vertexCount, layout.uv1Header.strideBits);
     }
 
+    if ((psoFlags & PSO_HAS_LM_UV) != 0u)
+    {
+        layout.lmUvByteOffset = cursor;
+        layout.lmUvHeader = LoadCompressedUvHeader(geometryChunksBuffer, cursor);
+        cursor += GetCompressedUvBlockAlignedBytes(vertexCount, layout.lmUvHeader.strideBits);
+    }
+
     layout.normalByteOffset = cursor;
     return layout;
 }
@@ -133,6 +141,7 @@ struct VertexAttributes
     float4 tangent;
     float2 uv0;
     float2 uv1;
+    float2 lmUv;
 };
 
 VertexAttributes LoadVertexAttributes(
@@ -177,6 +186,16 @@ VertexAttributes LoadVertexAttributes(
     else
     {
         attrs.uv1 = attrs.uv0;
+    }
+
+    if ((psoFlags & PSO_HAS_LM_UV) != 0u)
+    {
+        attrs.lmUv = DecodeCompressedUv(
+            geometryChunksBuffer, attrLayout.lmUvByteOffset, attrLayout.lmUvHeader, localVertexID);
+    }
+    else
+    {
+        attrs.lmUv = float2(-1.0f, -1.0f);
     }
 
     // TODO: skinning normal and tangent

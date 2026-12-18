@@ -10,6 +10,8 @@
 #include "pch.h"
 #include "ProgramUtils.h"
 
+#include "DeviceCaps.h"
+#include "GraphicsCore.h"
 #include "PipelineState.h"
 #include "ProgramManager.h"
 #include "Utility.h"
@@ -41,6 +43,32 @@ namespace ProgramUtils
         return desc;
     }
 
+    bool ShouldUseSm62Shaders()
+    {
+#if defined(NYX_USE_PRECOMPILED_SHADERS) && NYX_USE_PRECOMPILED_SHADERS
+        return true;
+#else
+        const Graphics::DeviceCaps& caps = Graphics::GetDeviceCaps();
+        if (caps.HighestShaderModel != 0 &&
+            (caps.HighestShaderModel < D3D_SHADER_MODEL_6_6 ||
+             caps.Tier == Graphics::FeatureTier::Compatibility))
+        {
+            return true;
+        }
+        return false;
+#endif
+    }
+
+    void ConfigureSm62Desc(ProgramDesc& desc)
+    {
+        desc.SetTargetProfile("sm_6_2");
+        desc.AddDefine("NYX_SM62_BINDLESS", "1");
+        const D3D12_ROOT_SIGNATURE_FLAGS stripped = desc.GetRootSignatureFlags() & ~(
+            D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+            D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED);
+        desc.SetRootSignatureFlags(stripped);
+    }
+
     ProgramDesc MakeGraphicsDesc(
         const std::string& sourceFile,
         const std::string& vertexEntry,
@@ -61,6 +89,8 @@ namespace ProgramUtils
             desc.AddEntryPoint(ShaderStage::Pixel, pixelEntry);
 
         AddBindlessRootSignatureFlags(desc, bindlessMode);
+        if (ShouldUseSm62Shaders())
+            ConfigureSm62Desc(desc);
         return desc;
     }
 
@@ -84,6 +114,8 @@ namespace ProgramUtils
         ProgramDesc desc(sourceFile);
         desc.AddEntryPoint(ShaderStage::Compute, computeEntry);
         AddBindlessRootSignatureFlags(desc, bindlessMode);
+        if (ShouldUseSm62Shaders())
+            ConfigureSm62Desc(desc);
         return desc;
     }
 

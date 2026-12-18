@@ -1,0 +1,1772 @@
+{
+  "metadata": {
+    "name": "Nyx Toaster Architecture Specification",
+    "version": "2.0.0",
+    "engine": "Nyx (DirectX 12 / MiniEngine)",
+    "target_profiles": {
+      "action_60fps": {
+        "name": "60fps Action Level Profile (Bayonetta 3 / NG4 / Sponza)",
+        "hardware": "Snapdragon 8cx Gen 3 (Adreno 690, SM 6.2, ResourceBindingTier 3, UMA)",
+        "resolution": "1280x720 (dynamic scale 540p-720p + spatial upscaler)",
+        "frame_budget_ms": 16.67,
+        "target_budget_ms": 15.0,
+        "vram_cap_mib": 1536,
+        "vlm_pool_mib": "32-48",
+        "vlm_upload_ring_mib": "2-4",
+        "lighting_mode_default": "Hybrid"
+      },
+      "zorah_stress_30fps": {
+        "name": "Zorah 540p Stress Profile",
+        "hardware": "Snapdragon 8cx Gen 3 (16 GB RAM)",
+        "resolution": "960x540",
+        "frame_budget_ms": 33.33,
+        "vg_chunk_mib": "8-16",
+        "vg_page_kib": 256,
+        "lod_pixel_error_px": "2.0-3.0"
+      }
+    },
+    "color_legend": {
+      "new": {
+        "stereotype": "NEW",
+        "classDef": "fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px,color:#1b5e20",
+        "meaning": "New class, subsystem, or CLI module to implement"
+      },
+      "interface": {
+        "stereotype": "IFACE",
+        "classDef": "fill:#e3f2fd,stroke:#1565c0,stroke-width:2px,stroke-dasharray:5 5,color:#0d47a1",
+        "meaning": "New abstraction interface decoupling Full vs Toaster backends"
+      },
+      "modified": {
+        "stereotype": "MOD",
+        "classDef": "fill:#fff3e0,stroke:#ef6c00,stroke-width:2px,color:#e65100",
+        "meaning": "Existing Nyx file/module requiring targeted refactoring"
+      },
+      "retained": {
+        "stereotype": "KEEP",
+        "classDef": "fill:#f5f5f5,stroke:#616161,stroke-width:1px,color:#212121",
+        "meaning": "Existing Nyx module retained intact (e.g. Full SM 6.6 tier or validation tools)"
+      },
+      "removed": {
+        "stereotype": "REMOVE",
+        "classDef": "fill:#ffebee,stroke:#c62828,stroke-width:2px,stroke-dasharray:3 3,color:#b71c1c",
+        "meaning": "Legacy dead dependency or SM 6.2-incompatible item to remove"
+      }
+    }
+  },
+  "layers": [
+    {
+      "id": "Apps",
+      "label": "Apps & CLI Entrypoints"
+    },
+    {
+      "id": "Core_RHI_Platform",
+      "label": "Core RHI, Platform & Memory"
+    },
+    {
+      "id": "Core_ShaderCompiler",
+      "label": "Core Shader Compiler & Reflection"
+    },
+    {
+      "id": "Model_LightingPolicy",
+      "label": "Lighting Policy & Scene Manifest"
+    },
+    {
+      "id": "Model_Rendering_SM62",
+      "label": "Rendering Pipeline (Full SM 6.6 / Toaster SM 6.2)"
+    },
+    {
+      "id": "Model_Streaming_VT",
+      "label": "VG & Virtual Texture Streaming"
+    },
+    {
+      "id": "Model_BakedGI_Runtime",
+      "label": "Baked GI Runtime (VLM + SH Probes)"
+    },
+    {
+      "id": "Model_OfflineBaker",
+      "label": "Offline Cook & Path-Traced Baker"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "SceneViewer",
+      "name": "SceneViewer",
+      "layer": "Apps",
+      "kind": "class",
+      "status": "modified",
+      "phase": "P0",
+      "files": [
+        "MiniEngine/SceneViewer/Main.cpp"
+      ],
+      "existing_anchors": [
+        "class SceneViewer",
+        "SceneViewer::Startup",
+        "SceneViewer::RenderScene",
+        "SceneViewer::ReloadModel"
+      ],
+      "target_symbols": [
+        "m_PrebuiltOnly",
+        "ApplyLightingPolicy",
+        "ReloadModel"
+      ],
+      "inherits": [],
+      "fields": [
+        "-bool m_PrebuiltOnly",
+        "-LightingPolicy m_LightingPolicy",
+        "-SceneManifest m_Manifest"
+      ],
+      "methods": [
+        "+Startup()",
+        "+Update(deltaT)",
+        "+RenderScene()",
+        "+ReloadModel(filePath, useOrbit, instanceCount)"
+      ],
+      "notes": "Add -prebuiltOnly and -lightingMode CLI/UI switches; verify SceneManifest against sun/asset hashes."
+    },
+    {
+      "id": "NyxBakerCLI",
+      "name": "NyxBakerCLI",
+      "layer": "Apps",
+      "kind": "class",
+      "status": "new",
+      "phase": "P0",
+      "files": [
+        "MiniEngine/BakerCLI/Main.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "RunCookMesh",
+        "RunCookVt",
+        "RunBakeLighting",
+        "RunBakeProbes"
+      ],
+      "inherits": [],
+      "fields": [
+        "-DeviceCaps m_Caps",
+        "-bool m_UseCpuOnly"
+      ],
+      "methods": [
+        "+RunCookMesh(args) int",
+        "+RunCookVt(args) int",
+        "+RunBakeLighting(args) int",
+        "+RunBakeProbes(args) int"
+      ],
+      "notes": "Standalone console executable (/SUBSYSTEM:CONSOLE) for x64 & ARM64; cook-mesh creates zero D3D12 device; GPU bake uses InitializeHeadless()."
+    },
+    {
+      "id": "LegacyZlibDep",
+      "name": "LegacyZlibDep",
+      "layer": "Apps",
+      "kind": "dependency",
+      "status": "removed",
+      "phase": "P0",
+      "files": [
+        "MiniEngine/SceneViewer/packages.config",
+        "MiniEngine/SceneViewer/SceneViewer.vcxproj",
+        "MiniEngine/Tests/Tests.vcxproj"
+      ],
+      "existing_anchors": [
+        "zlib-msvc-x64",
+        "zlibstatic.lib"
+      ],
+      "target_symbols": [],
+      "inherits": [],
+      "fields": [
+        "-pkg zlib-msvc-x64 (dead)"
+      ],
+      "methods": [
+        "+RemoveDeadPackageRef()"
+      ],
+      "notes": "FileUtility.cpp commented out zlib.h long ago in favor of lz4. Remove dead NuGet/lib references instead of porting zlib to ARM64."
+    },
+    {
+      "id": "GraphicsCore",
+      "name": "GraphicsCore",
+      "layer": "Core_RHI_Platform",
+      "kind": "namespace",
+      "status": "modified",
+      "phase": "P0",
+      "files": [
+        "MiniEngine/Core/RHI/GraphicsCore.h",
+        "MiniEngine/Core/RHI/GraphicsCore.cpp"
+      ],
+      "existing_anchors": [
+        "void Initialize",
+        "void Shutdown",
+        "g_Device",
+        "QueryVideoMemoryInfo"
+      ],
+      "target_symbols": [
+        "InitializeHeadless",
+        "GetDeviceCaps"
+      ],
+      "inherits": [],
+      "fields": [
+        "+ID3D12Device2* g_Device",
+        "+DeviceCaps g_DeviceCaps"
+      ],
+      "methods": [
+        "+Initialize(RequireDXRSupport)",
+        "+InitializeHeadless(useWarp)",
+        "+GetDeviceCaps() DeviceCaps",
+        "+Shutdown()"
+      ],
+      "notes": "Split InitializeHeadless() from Display, TemporalEffects, PostEffects, SSAO, XeGTAO, ParticleEffectManager, GameInput, and ImGuiManager."
+    },
+    {
+      "id": "DeviceCaps",
+      "name": "DeviceCaps",
+      "layer": "Core_RHI_Platform",
+      "kind": "struct",
+      "status": "new",
+      "phase": "P0",
+      "files": [
+        "MiniEngine/Core/RHI/DeviceCaps.h",
+        "MiniEngine/Core/RHI/DeviceCaps.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "FeatureTier",
+        "DeviceCaps",
+        "ProbeDeviceCaps"
+      ],
+      "inherits": [],
+      "fields": [
+        "+FeatureTier Tier",
+        "+D3D_SHADER_MODEL HighestShaderModel",
+        "+D3D12_RESOURCE_BINDING_TIER ResourceBindingTier",
+        "+D3D12_TILED_RESOURCES_TIER TiledResourcesTier",
+        "+D3D12_SAMPLER_FEEDBACK_TIER SamplerFeedbackTier",
+        "+bool MeshShaderSupported",
+        "+bool Int64AtomicSupported",
+        "+bool IsUMA"
+      ],
+      "methods": [
+        "+ProbeDeviceCaps(device, adapter) DeviceCaps",
+        "+SelectFeatureTier(caps) FeatureTier"
+      ],
+      "notes": "Unified GPU capability tiering {Full, Compatibility, Baker}; detects UMA via D3D12_FEATURE_ARCHITECTURE + IDXGIAdapter3::QueryVideoMemoryInfo."
+    },
+    {
+      "id": "SimdPlatform",
+      "name": "SimdPlatform",
+      "layer": "Core_RHI_Platform",
+      "kind": "namespace",
+      "status": "new",
+      "phase": "P0",
+      "files": [
+        "MiniEngine/Core/Math/SimdPlatform.h"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "MemCopyNonTemporal",
+        "FloatToHalf",
+        "HalfToFloat",
+        "BitScanForward32"
+      ],
+      "inherits": [],
+      "fields": [],
+      "methods": [
+        "+MemCopyNonTemporal(dst, src, size)",
+        "+FloatToHalf(value) uint16_t",
+        "+HalfToFloat(value) float",
+        "+Crc32Hash(data, size, seed) size_t",
+        "+BitScanForward32(mask) uint32_t"
+      ],
+      "notes": "DirectXMath baseline for vector math + minimal portable primitives for x64 SSE/F16C and ARM64 NEON/<bit>."
+    },
+    {
+      "id": "GpuMemory",
+      "name": "GpuMemory",
+      "layer": "Core_RHI_Platform",
+      "kind": "namespace",
+      "status": "modified",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Core/RHI/GpuMemory.h",
+        "MiniEngine/Core/RHI/GpuMemory.cpp"
+      ],
+      "existing_anchors": [
+        "enum class GpuMemoryPool",
+        "VgGeometryChunks",
+        "VtPhysicalTilePool",
+        "GetBudgetStats"
+      ],
+      "target_symbols": [
+        "VlmPhysicalTilePool",
+        "ProbeVolumePool",
+        "ApplyUmaBudgetCaps"
+      ],
+      "inherits": [],
+      "fields": [
+        "+Pool VgGeometryChunks",
+        "+Pool VtPhysicalTilePool",
+        "+Pool VlmPhysicalTilePool",
+        "+Pool ProbeVolumePool"
+      ],
+      "methods": [
+        "+Initialize(device, adapter)",
+        "+ApplyUmaBudgetCaps(caps)",
+        "+GetMemorySnapshot(outSnapshot)"
+      ],
+      "notes": "Add VLM & probe memory pools and enforce UMA budget caps (<= 1.2-1.5 GiB total, VLM 32-48 MiB, staging 2-4 MiB)."
+    },
+    {
+      "id": "NyxVtContainer",
+      "name": "NyxVtContainer",
+      "layer": "Core_RHI_Platform",
+      "kind": "class",
+      "status": "modified",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Core/RHI/NyxVtContainer.h",
+        "MiniEngine/Core/RHI/NyxVtContainer.cpp"
+      ],
+      "existing_anchors": [
+        "kNyxVtVersion",
+        "struct NyxVtFileHeader",
+        "struct NyxVtTextureEntry"
+      ],
+      "target_symbols": [
+        "TileBorderTexels",
+        "ReadStaticMinMipMap",
+        "NyxVtStreamWriter"
+      ],
+      "inherits": [],
+      "fields": [
+        "+uint32_t Version",
+        "+uint16_t TileBorderTexels",
+        "+uint32_t LockstepPairTexId",
+        "+uint64_t LightingHeaderOffset"
+      ],
+      "methods": [
+        "+Open(path, outError)",
+        "+ReadTileWithBorder(texId, mip, tileIdx)",
+        "+ReadStaticMinMipMap(texId)",
+        "+ReadLockstepTilePair(pairId, mip, tileIdx)"
+      ],
+      "notes": "Extend .nyxvt v2 with 4px BC-aligned SVT borders, static MinMip table, lockstep BC6H+BC7 VLM pairs, and lighting metadata."
+    },
+    {
+      "id": "DirectXTexBcEncoder",
+      "name": "DirectXTexBcEncoder",
+      "layer": "Core_RHI_Platform",
+      "kind": "namespace",
+      "status": "modified",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/AssetBuild/TextureConvert.h",
+        "MiniEngine/Model/AssetBuild/TextureConvert.cpp"
+      ],
+      "existing_anchors": [
+        "CompressTexture",
+        "CompileSceneTexturesToNyxVt",
+        "D3D11CreateDevice"
+      ],
+      "target_symbols": [
+        "EncodeVlmTilesBc6hBc7",
+        "CompressImageGpuChunked",
+        "SetTextureCompressPolicy"
+      ],
+      "inherits": [],
+      "fields": [
+        "-GpuBcEncoderState g_GpuBcEncoder",
+        "-TextureCompressPolicy g_CompressPolicy"
+      ],
+      "methods": [
+        "+CompressTexture(src, format, dst)",
+        "+CompressImageGpuChunked(src, chunkDim, dst)",
+        "+EncodeVlmTilesBc6hBc7(tiles, parallelCpuFallback)"
+      ],
+      "notes": "Chunked D3D11 GPU BC6H/BC7 (512x512 tiles + Flush anti-TDR) with 256x256 retry + circuit breaker and TEX_COMPRESS_PARALLEL CPU fallback."
+    },
+    {
+      "id": "ProgressReporter",
+      "name": "ProgressReporter",
+      "layer": "Core_RHI_Platform",
+      "kind": "class",
+      "status": "new",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Core/Util/ProgressReporter.h"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class ProgressReporter",
+        "Update",
+        "LogMessage",
+        "Finish"
+      ],
+      "inherits": [],
+      "fields": [
+        "-bool m_IsTty",
+        "-double m_TotalWork",
+        "-double m_NonTtyHeartbeatSec"
+      ],
+      "methods": [
+        "+Update(doneWork, detail, force)",
+        "+LogMessage(message)",
+        "+Finish(summary)"
+      ],
+      "notes": "Dual-mode console progress bar: live \\r updates in TTY and throttled heartbeat lines with ETA in redirected/non-TTY logs."
+    },
+    {
+      "id": "IShaderBackend",
+      "name": "IShaderBackend",
+      "layer": "Core_ShaderCompiler",
+      "kind": "interface",
+      "status": "interface",
+      "phase": "P0",
+      "files": [
+        "MiniEngine/Core/ShaderCompiler/IShaderBackend.h"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class IShaderBackend",
+        "BuildOrLoadProgram"
+      ],
+      "inherits": [],
+      "fields": [],
+      "methods": [
+        "+BuildOrLoadProgram(desc, outLog)* shared_ptr~Program~"
+      ],
+      "notes": "Separates runtime Slang+DXC compilation from offline precompiled DXIL + serialized reflection loading."
+    },
+    {
+      "id": "RuntimeSlangBackend",
+      "name": "RuntimeSlangBackend",
+      "layer": "Core_ShaderCompiler",
+      "kind": "class",
+      "status": "new",
+      "phase": "P0",
+      "files": [
+        "MiniEngine/Core/ShaderCompiler/RuntimeSlangBackend.h",
+        "MiniEngine/Core/ShaderCompiler/RuntimeSlangBackend.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class RuntimeSlangBackend",
+        "BuildOrLoadProgram"
+      ],
+      "inherits": [
+        "IShaderBackend"
+      ],
+      "fields": [
+        "-ComPtr~IGlobalSession~ m_GlobalSession"
+      ],
+      "methods": [
+        "+BuildOrLoadProgram(desc, outLog) shared_ptr~Program~ override",
+        "+ExportPermutationArchive(manifestPath)"
+      ],
+      "notes": "Extracted from ProgramManager::BuildProgram; used on dev machines and offline shader cooking."
+    },
+    {
+      "id": "PrecompiledDxilBackend",
+      "name": "PrecompiledDxilBackend",
+      "layer": "Core_ShaderCompiler",
+      "kind": "class",
+      "status": "new",
+      "phase": "P0",
+      "files": [
+        "MiniEngine/Core/ShaderCompiler/PrecompiledDxilBackend.h",
+        "MiniEngine/Core/ShaderCompiler/PrecompiledDxilBackend.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class PrecompiledDxilBackend",
+        "BuildOrLoadProgram",
+        "DeserializeReflectionAndRootSig"
+      ],
+      "inherits": [
+        "IShaderBackend"
+      ],
+      "fields": [
+        "-ShaderArchiveHeader m_ArchiveHeader",
+        "-unordered_map~string, DxilEntry~ m_Entries"
+      ],
+      "methods": [
+        "+BuildOrLoadProgram(desc, outLog) shared_ptr~Program~ override",
+        "+DeserializeReflectionAndRootSig(entry)"
+      ],
+      "notes": "Loads offline SM 6.2 DXIL + serialized ProgramReflection + RootSignature + permutation manifest; zero Slang/DXC runtime dependency on ARM64."
+    },
+    {
+      "id": "ProgramManager",
+      "name": "ProgramManager",
+      "layer": "Core_ShaderCompiler",
+      "kind": "class",
+      "status": "modified",
+      "phase": "P0",
+      "files": [
+        "MiniEngine/Core/ShaderCompiler/ProgramManager.h",
+        "MiniEngine/Core/ShaderCompiler/ProgramManager.cpp",
+        "MiniEngine/Core/ShaderCompiler/ProgramDesc.h"
+      ],
+      "existing_anchors": [
+        "class ProgramManager",
+        "GetProgram",
+        "BuildRootSignatureFromReflection",
+        "m_TargetProfile"
+      ],
+      "target_symbols": [
+        "BuildUnboundedTableRootSig",
+        "SetShaderBackend"
+      ],
+      "inherits": [],
+      "fields": [
+        "-unique_ptr~IShaderBackend~ m_Backend",
+        "-unordered_map~string, shared_ptr~Program~~ m_Cache"
+      ],
+      "methods": [
+        "+GetProgram(desc, outLog) shared_ptr~Program~",
+        "+SetShaderBackend(backend)",
+        "+BuildUnboundedTableRootSig(bindings)"
+      ],
+      "notes": "Supports sm_6_2 profile, Unbounded Descriptor Tables (bypassing 32-slot DynamicDescriptorHeap bitmap), and permutation manifest validation."
+    },
+    {
+      "id": "ProgramBinder",
+      "name": "ProgramBinder",
+      "layer": "Core_ShaderCompiler",
+      "kind": "class",
+      "status": "modified",
+      "phase": "P0",
+      "files": [
+        "MiniEngine/Core/ShaderCompiler/ProgramBinder.h",
+        "MiniEngine/Core/ShaderCompiler/ProgramBinder.cpp",
+        "MiniEngine/Core/ShaderCompiler/ProgramReflection.h"
+      ],
+      "existing_anchors": [
+        "class ProgramBinder",
+        "class ProgramReflection",
+        "ProgramBindingKind"
+      ],
+      "target_symbols": [
+        "ProgramScalarType",
+        "SerializeReflection",
+        "DeserializeReflection"
+      ],
+      "inherits": [],
+      "fields": [
+        "-const Program& m_Program",
+        "-BindlessSlot m_UnboundedTableSlot"
+      ],
+      "methods": [
+        "+SetRootSignature()",
+        "+Apply()",
+        "+SerializeReflection(stream)"
+      ],
+      "notes": "Decouple ProgramBinder.cpp from slang.h by introducing engine-owned ProgramScalarType; add reflection binary serialization."
+    },
+    {
+      "id": "LightingPolicy",
+      "name": "LightingPolicy",
+      "layer": "Model_LightingPolicy",
+      "kind": "class",
+      "status": "new",
+      "phase": "P0",
+      "files": [
+        "MiniEngine/Model/Scene/LightingPolicy.h",
+        "MiniEngine/Model/Scene/LightingPolicy.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "enum class LightingMode",
+        "class LightingPolicy"
+      ],
+      "inherits": [],
+      "fields": [
+        "+LightingMode Mode = Hybrid",
+        "+bool EnableDynamicLocalLights",
+        "+bool EnableCharacterContactAO",
+        "+string FallbackReason"
+      ],
+      "methods": [
+        "+ResolveMode(caps, manifest, sunParams) LightingMode",
+        "+SetMode(mode)",
+        "+RequiresPsoRebuild() bool"
+      ],
+      "notes": "LightingMode { Baked, Hybrid (default), DynamicFallback }; switches shader permutations/PSOs and handles automatic fallback on stale/missing bakes."
+    },
+    {
+      "id": "SceneManifest",
+      "name": "SceneManifest",
+      "layer": "Model_LightingPolicy",
+      "kind": "struct",
+      "status": "new",
+      "phase": "P0",
+      "files": [
+        "MiniEngine/Model/Scene/SceneManifest.h",
+        "MiniEngine/Model/Scene/SceneManifest.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "struct SceneManifest",
+        "ValidateAgainstScene"
+      ],
+      "inherits": [],
+      "fields": [
+        "+uint64_t MiniAssetHash",
+        "+uint64_t VlmArchiveHash",
+        "+uint64_t ProbeArchiveHash",
+        "+Vector3 BakedSunDirection",
+        "+Vector3 BakedSunColor",
+        "+float BakedSunAngularDiameter",
+        "+float BakedSunToSkyRatio",
+        "+vector~uint8_t~ StaticInstanceFlags"
+      ],
+      "methods": [
+        "+LoadFromJson(path) bool",
+        "+SaveToJson(path) bool",
+        "+ValidateAgainstScene(sunParams, miniHash) bool"
+      ],
+      "notes": "Locks sun direction, angular diameter, color, and sun-to-sky ratio as bake inputs; mismatch triggers DynamicFallback or re-bake prompt."
+    },
+    {
+      "id": "DynamicLocalLightArray",
+      "name": "DynamicLocalLightArray",
+      "layer": "Model_LightingPolicy",
+      "kind": "class",
+      "status": "new",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/Scene/DynamicLocalLightArray.h",
+        "MiniEngine/Model/Scene/DynamicLocalLightArray.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class DynamicLocalLightArray",
+        "kMaxHybridDynamicLights"
+      ],
+      "inherits": [],
+      "fields": [
+        "+static constexpr uint32_t kMaxHybridDynamicLights = 16",
+        "-LightData m_Lights[16]"
+      ],
+      "methods": [
+        "+PushFrameLight(lightData)",
+        "+BindConstantBuffer(binder)"
+      ],
+      "notes": "Zero-shadow weapon/VFX dynamic point lights in Hybrid mode via small CBV array; replaces heavy 4K FillLightGrid pass."
+    },
+    {
+      "id": "Renderer",
+      "name": "Renderer",
+      "layer": "Model_Rendering_SM62",
+      "kind": "namespace",
+      "status": "modified",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/Scene/Renderer.h",
+        "MiniEngine/Model/Scene/Renderer.cpp"
+      ],
+      "existing_anchors": [
+        "RenderVisibility",
+        "ResolveVBufferToGBuffer",
+        "ExportDepth",
+        "class RenderView"
+      ],
+      "target_symbols": [
+        "ConfigureBackends",
+        "RenderDeferredLighting"
+      ],
+      "inherits": [],
+      "fields": [
+        "-unique_ptr~IDagCuller~ s_DagCuller",
+        "-unique_ptr~IVisBufferRasterizer~ s_VisRasterizer",
+        "-unique_ptr~IShadowBackend~ s_ShadowBackend"
+      ],
+      "methods": [
+        "+ConfigureBackends(caps, policy)",
+        "+RenderVisibility(ctx, view, frame)",
+        "+ResolveVBufferToGBuffer(ctx, view, frame)"
+      ],
+      "notes": "Selects Full vs Compatibility backends via DeviceCaps; updates GeometryCommon.slang to 32-bit triangle unpacking."
+    },
+    {
+      "id": "IDagCuller",
+      "name": "IDagCuller",
+      "layer": "Model_Rendering_SM62",
+      "kind": "interface",
+      "status": "interface",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/VirtualGeometry/IDagCuller.h"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class IDagCuller",
+        "CullScene"
+      ],
+      "inherits": [],
+      "fields": [],
+      "methods": [
+        "+CullScene(ctx, view, hzb, passIdx)* void"
+      ],
+      "notes": "Decouples SM 6.6 persistent thread DAG culling from SM 6.2 BFS indirect culling."
+    },
+    {
+      "id": "PersistentDagCuller",
+      "name": "PersistentDagCuller",
+      "layer": "Model_Rendering_SM62",
+      "kind": "class",
+      "status": "retained",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/Shaders/VirtualGeometry/DAGCull.slang"
+      ],
+      "existing_anchors": [
+        "computeMain",
+        "ProcessNodeBatch",
+        "ProcessMeshletBatch"
+      ],
+      "target_symbols": [
+        "computeMain"
+      ],
+      "inherits": [
+        "IDagCuller"
+      ],
+      "fields": [
+        "-ComputePSO m_DAGCullPSO[2]"
+      ],
+      "methods": [
+        "+CullScene(ctx, view, hzb, passIdx) override"
+      ],
+      "notes": "Retained strictly for Full (SM 6.6 desktop) tier; existing DAGCull.slang while(true) loop."
+    },
+    {
+      "id": "BfsIndirectDagCuller",
+      "name": "BfsIndirectDagCuller",
+      "layer": "Model_Rendering_SM62",
+      "kind": "class",
+      "status": "new",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/VirtualGeometry/BfsIndirectDagCuller.h",
+        "MiniEngine/Model/VirtualGeometry/BfsIndirectDagCuller.cpp",
+        "MiniEngine/Model/Shaders/VirtualGeometry/BfsDagCull.slang"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class BfsIndirectDagCuller",
+        "CullScene",
+        "MaxNodesCapacity"
+      ],
+      "inherits": [
+        "IDagCuller"
+      ],
+      "fields": [
+        "-uint32_t m_MaxBvhDepth",
+        "-uint32_t m_MaxCandidateMeshlets",
+        "-uint32_t m_MaxVisibleMeshlets"
+      ],
+      "methods": [
+        "+CullScene(ctx, view, hzb, passIdx) override",
+        "+EmitDrawInstancedArgs(ctx)"
+      ],
+      "notes": "Multi-pass BFS ExecuteIndirect culler (zero while(true) deadlock on Adreno 690); passes buffer caps via CBV (no extra shader permutation)."
+    },
+    {
+      "id": "IVisBufferRasterizer",
+      "name": "IVisBufferRasterizer",
+      "layer": "Model_Rendering_SM62",
+      "kind": "interface",
+      "status": "interface",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/Scene/IVisBufferRasterizer.h"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class IVisBufferRasterizer",
+        "RasterizeVisibility"
+      ],
+      "inherits": [],
+      "fields": [],
+      "methods": [
+        "+RasterizeVisibility(ctx, view, frame, passIdx)* void"
+      ],
+      "notes": "Abstracts Mesh Shader 64-bit atomic VisBuffer vs SM 6.2 VS Vertex Pulling R32_UINT + HW Depth."
+    },
+    {
+      "id": "MeshShaderVisRasterizer",
+      "name": "MeshShaderVisRasterizer",
+      "layer": "Model_Rendering_SM62",
+      "kind": "class",
+      "status": "retained",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/Shaders/VirtualGeometry/VBufferMesh.slang"
+      ],
+      "existing_anchors": [
+        "meshMain",
+        "pixelMain",
+        "InterlockedMax"
+      ],
+      "target_symbols": [
+        "meshMain",
+        "pixelMain"
+      ],
+      "inherits": [
+        "IVisBufferRasterizer"
+      ],
+      "fields": [
+        "-MeshShaderPSO m_VBufferMeshPSO[2]"
+      ],
+      "methods": [
+        "+RasterizeVisibility(ctx, view, frame, passIdx) override",
+        "+ExportDepth(ctx)"
+      ],
+      "notes": "Retained for Full SM 6.6 tier."
+    },
+    {
+      "id": "VertexPullingVisRasterizer",
+      "name": "VertexPullingVisRasterizer",
+      "layer": "Model_Rendering_SM62",
+      "kind": "class",
+      "status": "new",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/Scene/VertexPullingVisRasterizer.h",
+        "MiniEngine/Model/Scene/VertexPullingVisRasterizer.cpp",
+        "MiniEngine/Model/Shaders/VirtualGeometry/VBufferVS.slang"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class VertexPullingVisRasterizer",
+        "RasterizeVisibility"
+      ],
+      "inherits": [
+        "IVisBufferRasterizer"
+      ],
+      "fields": [
+        "-ColorBuffer m_VisBufferR32",
+        "-GraphicsPSO m_OpaqueVsPsPSO",
+        "-GraphicsPSO m_AlphaTestVsPsPSO",
+        "-CommandSignature m_DrawIndirectSig"
+      ],
+      "methods": [
+        "+RasterizeVisibility(ctx, view, frame, passIdx) override",
+        "-SplitAlphaTestQueue(ctx)"
+      ],
+      "notes": "SM 6.2 DrawInstanced Indirect VS vertex pulling COMPRESSED1 -> R32_UINT RTV + HW D32_FLOAT Early-Z (splits alpha-test queue; deletes ExportDepth)."
+    },
+    {
+      "id": "ObjectVelocityPass",
+      "name": "ObjectVelocityPass",
+      "layer": "Model_Rendering_SM62",
+      "kind": "namespace",
+      "status": "modified",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/Shaders/VirtualGeometry/ObjectVelocity.slang",
+        "MiniEngine/Model/Shaders/VirtualGeometry/ResolveVBufferToGBuffer.slang"
+      ],
+      "existing_anchors": [
+        "g_VBuffer",
+        "g_ObjectVelocity",
+        "ResolveVBufferToGBufferConstants"
+      ],
+      "target_symbols": [
+        "g_SceneDepth",
+        "SampleBakedIndirectAndSunVis"
+      ],
+      "inherits": [],
+      "fields": [
+        "+Texture2D~uint~ g_VBufferR32",
+        "+Texture2D~float~ g_SceneDepth"
+      ],
+      "methods": [
+        "+ResolveVBufferToGBuffer()",
+        "+ComputeObjectVelocity()"
+      ],
+      "notes": "Downstream adaptation: read R32_UINT VisBuffer + D32_FLOAT depth in SM 6.2; integrate VLM + SH Probe indirect fusion zero-GBuffer-bloat."
+    },
+    {
+      "id": "IShadowBackend",
+      "name": "IShadowBackend",
+      "layer": "Model_Rendering_SM62",
+      "kind": "interface",
+      "status": "interface",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/VSM/IShadowBackend.h"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class IShadowBackend",
+        "PrepareShadowViews",
+        "RenderShadows",
+        "BindSamplingResources"
+      ],
+      "inherits": [],
+      "fields": [],
+      "methods": [
+        "+PrepareShadowViews(ctx, view, sun)* void",
+        "+RenderShadows(ctx, frame)* void",
+        "+BindSamplingResources(ctx, binder)* void"
+      ],
+      "notes": "Unified shadow interface backing shader-side IShadowSampler abstraction."
+    },
+    {
+      "id": "VsmShadowBackend",
+      "name": "VsmShadowBackend",
+      "layer": "Model_Rendering_SM62",
+      "kind": "class",
+      "status": "modified",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/VSM/VirtualShadowMap.h",
+        "MiniEngine/Model/VSM/VirtualShadowMap.cpp",
+        "MiniEngine/Model/Shaders/VSM/VsmDAGCull.slang"
+      ],
+      "existing_anchors": [
+        "AddDirectionalClipmap",
+        "RenderDirectionalPhysicalPagesDepth",
+        "BindSamplingResources"
+      ],
+      "target_symbols": [
+        "class VsmShadowBackend"
+      ],
+      "inherits": [
+        "IShadowBackend"
+      ],
+      "fields": [
+        "-uint32_t m_PhysicalPoolPages"
+      ],
+      "methods": [
+        "+PrepareShadowViews(ctx, view, sun) override",
+        "+RenderShadows(ctx, frame) override",
+        "+BindSamplingResources(ctx, binder) override"
+      ],
+      "notes": "Retained ONLY for Full SM 6.6 tier; VsmDAGCull.slang is NOT ported to BFS/SM 6.2."
+    },
+    {
+      "id": "CsmShadowBackend",
+      "name": "CsmShadowBackend",
+      "layer": "Model_Rendering_SM62",
+      "kind": "class",
+      "status": "new",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/VSM/CsmShadowBackend.h",
+        "MiniEngine/Model/VSM/CsmShadowBackend.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class CsmShadowBackend",
+        "RenderDynamicCastersOnly"
+      ],
+      "inherits": [
+        "IShadowBackend"
+      ],
+      "fields": [
+        "-uint32_t m_CascadeCount",
+        "-ShadowBuffer m_CascadeAtlas1024",
+        "-bool m_DynamicCastersOnly"
+      ],
+      "methods": [
+        "+PrepareShadowViews(ctx, view, sun) override",
+        "+RenderShadows(ctx, frame) override",
+        "+BindSamplingResources(ctx, binder) override"
+      ],
+      "notes": "Hybrid mode renders dynamic casters only into 1-2 1024^2 cascades (composed via min(VLM_StaticSunVis, CSM_DynamicVis)); DynamicFallback renders full scene."
+    },
+    {
+      "id": "Reconstruction",
+      "name": "Reconstruction",
+      "layer": "Model_Rendering_SM62",
+      "kind": "namespace",
+      "status": "modified",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Core/PostProcess/Reconstruction.h",
+        "MiniEngine/Core/PostProcess/Reconstruction.cpp"
+      ],
+      "existing_anchors": [
+        "PrepareFrame",
+        "Render",
+        "GetStatus"
+      ],
+      "target_symbols": [
+        "SelectUpscalerByCaps"
+      ],
+      "inherits": [],
+      "fields": [
+        "-DlssBackend m_Dlss",
+        "-SpatialUpscalerBackend m_SpatialUpscaler"
+      ],
+      "methods": [
+        "+PrepareFrame(output, nativeDebugView)",
+        "+Render(hasScene)",
+        "+SelectUpscalerByCaps(caps)"
+      ],
+      "notes": "Select upscaler strictly by DeviceCaps (DLSS only when NGX supported, else TAA or SpatialUpscalerBackend); no arch-based feature split."
+    },
+    {
+      "id": "SpatialUpscalerBackend",
+      "name": "SpatialUpscalerBackend",
+      "layer": "Model_Rendering_SM62",
+      "kind": "class",
+      "status": "new",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Core/PostProcess/SpatialUpscalerBackend.h",
+        "MiniEngine/Core/PostProcess/SpatialUpscalerBackend.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class SpatialUpscalerBackend",
+        "UpscaleAndSharpen"
+      ],
+      "inherits": [],
+      "fields": [
+        "-ComputePSO m_EasuPSO",
+        "-ComputePSO m_RcasPSO"
+      ],
+      "methods": [
+        "+Initialize()",
+        "+UpscaleAndSharpen(ctx, srcColor, dstColor)"
+      ],
+      "notes": "60fps Toaster spatial upscaler (FSR 1 EASU+RCAS / lightweight sharpen) for 540p-720p dynamic scaling; GSR deferred to P3."
+    },
+    {
+      "id": "GeometryStreaming",
+      "name": "GeometryStreaming",
+      "layer": "Model_Streaming_VT",
+      "kind": "namespace",
+      "status": "modified",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/VirtualGeometry/GeometryStreaming.h",
+        "MiniEngine/Model/VirtualGeometry/GeometryStreaming.cpp",
+        "MiniEngine/Model/Scene/Model.h"
+      ],
+      "existing_anchors": [
+        "kPageSizeInBytes",
+        "kChunkSizeInBytes",
+        "PinRootPages",
+        "m_GeometryChunksGPU"
+      ],
+      "target_symbols": [
+        "ConfigureChunkBudget"
+      ],
+      "inherits": [],
+      "fields": [
+        "+const uint32_t kPageSizeInBytes = 256 KiB",
+        "+uint32_t RuntimeChunkSizeBytes = 8-16 MiB",
+        "+uint32_t MaxUploadPagesPerFrame"
+      ],
+      "methods": [
+        "+Initialize(model)",
+        "+ConfigureChunkBudget(caps)",
+        "+Update(frameIndex)"
+      ],
+      "notes": "Keep .mini kPageSizeInBytes = 256 KiB invariant; shrink kChunkSizeInBytes to 8-16 MiB (32/64 pages) and cap uploads to 4-8 pages/frame on UMA."
+    },
+    {
+      "id": "TextureStreaming",
+      "name": "TextureStreaming",
+      "layer": "Model_Streaming_VT",
+      "kind": "namespace",
+      "status": "modified",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/VirtualTexture/TextureStreaming.h",
+        "MiniEngine/Model/VirtualTexture/TextureStreaming.cpp"
+      ],
+      "existing_anchors": [
+        "InitializeSceneStreaming",
+        "UpdateSceneStreaming",
+        "BeginSceneFeedbackCapture"
+      ],
+      "target_symbols": [
+        "SetVtSystemBackend",
+        "RegisterLockstepVlmStack"
+      ],
+      "inherits": [],
+      "fields": [
+        "-unique_ptr~IVtSystem~ s_VtSystem",
+        "-uint32_t s_UploadRingBytes"
+      ],
+      "methods": [
+        "+InitializeSceneStreaming(model, caps)",
+        "+UpdateSceneStreaming(ctx)",
+        "+RegisterLockstepVlmStack(vlm)"
+      ],
+      "notes": "Routes strictly to either FullHardwareVtSystem or ToasterSoftwareVtSystem (never HW Tiled + SW Feedback); shrinks staging ring to 2-4 MiB on UMA."
+    },
+    {
+      "id": "IVtSystem",
+      "name": "IVtSystem",
+      "layer": "Model_Streaming_VT",
+      "kind": "interface",
+      "status": "interface",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/VirtualTexture/IVtSystem.h"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class IVtSystem",
+        "BeginFeedbackCapture",
+        "ResolveFeedbackAndStream"
+      ],
+      "inherits": [],
+      "fields": [],
+      "methods": [
+        "+BeginFeedbackCapture(ctx)* void",
+        "+ResolveFeedbackAndStream(ctx)* void",
+        "+MapLockstepTilePair(pairId, mip, tileIdx)* bool"
+      ],
+      "notes": "Unifies VT feedback + residency into two clean backends; pairs with shader-side IVirtualTextureSampler."
+    },
+    {
+      "id": "FullHardwareVtSystem",
+      "name": "FullHardwareVtSystem",
+      "layer": "Model_Streaming_VT",
+      "kind": "class",
+      "status": "modified",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/VirtualTexture/SparseTexture.h",
+        "MiniEngine/Model/VirtualTexture/TextureFeedback.h"
+      ],
+      "existing_anchors": [
+        "class SparseTexture",
+        "class FeedbackCollector",
+        "BindFeedbackDescriptor"
+      ],
+      "target_symbols": [
+        "class FullHardwareVtSystem"
+      ],
+      "inherits": [
+        "IVtSystem"
+      ],
+      "fields": [
+        "-vector~SparseTexture~ m_SparseTextures",
+        "-FeedbackCollector m_HardwareFeedback"
+      ],
+      "methods": [
+        "+BeginFeedbackCapture(ctx) override",
+        "+ResolveFeedbackAndStream(ctx) override",
+        "+MapLockstepTilePair(pairId, mip, tileIdx) override"
+      ],
+      "notes": "Full tier (SM 6.5+ Sampler Feedback + Tiled Resources Tier 2) only."
+    },
+    {
+      "id": "ToasterSoftwareVtSystem",
+      "name": "ToasterSoftwareVtSystem",
+      "layer": "Model_Streaming_VT",
+      "kind": "class",
+      "status": "new",
+      "phase": "P1",
+      "files": [
+        "MiniEngine/Model/VirtualTexture/ToasterSoftwareVtSystem.h",
+        "MiniEngine/Model/VirtualTexture/ToasterSoftwareVtSystem.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class ToasterSoftwareVtSystem",
+        "SoftwarePageTable",
+        "SoftwareFeedbackReadback"
+      ],
+      "inherits": [
+        "IVtSystem"
+      ],
+      "fields": [
+        "-GpuResource m_VlmPhysPool0",
+        "-GpuResource m_VlmPhysPool1",
+        "-GpuResource m_VlmPageTable",
+        "-SoftwareFeedbackReadback m_Feedback"
+      ],
+      "methods": [
+        "+BeginFeedbackCapture(ctx) override",
+        "+ResolveFeedbackAndStream(ctx) override",
+        "+AttachVlmContainer(container) bool",
+        "+MapLockstepTilePair(pairId, mip, tileIdx) override"
+      ],
+      "notes": "SM 6.2 mandatory path: 32-slot (8x4) lockstep BC6H+BC7 physical pools, R16G16_UINT mipmapped Software Page Table, and 4x4 InterlockedOr GPU feedback readback (zero UpdateTileMappings / SamplerFeedback)."
+    },
+    {
+      "id": "VirtualLightmapSystem",
+      "name": "VirtualLightmapSystem",
+      "layer": "Model_BakedGI_Runtime",
+      "kind": "class",
+      "status": "new",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/BakedGI/VirtualLightmapSystem.h",
+        "MiniEngine/Model/BakedGI/VirtualLightmapSystem.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class VirtualLightmapSystem",
+        "LoadBakedLightArchive",
+        "BindToResolvePass"
+      ],
+      "inherits": [],
+      "fields": [
+        "-shared_ptr~NyxVtContainer~ m_VlmContainer",
+        "-TextureRef m_VlmLayer0Tex",
+        "-TextureRef m_VlmLayer1Tex",
+        "-StructuredBuffer m_VlmInstanceLutBuffer",
+        "-uint32_t m_InstanceCount",
+        "-uint32_t m_PoolCapMiB"
+      ],
+      "methods": [
+        "+LoadBakedLightArchive(vlmPath, manifest) bool",
+        "+BindToResolvePass(binder)",
+        "+Shutdown()"
+      ],
+      "notes": "Dual-layer lockstep MegaTexture VLM: Layer 0 BC6H Irradiance + Layer 1 BC7 (Directional Gradient RGB + Static SunVis A); loads 256px tail + v2 VlmInstanceTransform LUT and attaches .vlm.nyxvt to ToasterSoftwareVtSystem."
+    },
+    {
+      "id": "ProbeVolumeSystem",
+      "name": "ProbeVolumeSystem",
+      "layer": "Model_BakedGI_Runtime",
+      "kind": "class",
+      "status": "new",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/BakedGI/ProbeVolumeSystem.h",
+        "MiniEngine/Model/BakedGI/ProbeVolumeSystem.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class ProbeVolumeSystem",
+        "LoadProbeArchive",
+        "BindToLightingPass"
+      ],
+      "inherits": [],
+      "fields": [
+        "-unique_ptr~IrradianceProbeGrid~ m_IrradianceGrid",
+        "-unique_ptr~LocalReflectionProbeArray~ m_ReflectionProbes"
+      ],
+      "methods": [
+        "+LoadProbeArchive(probePath) bool",
+        "+BindToLightingPass(binder)",
+        "+EvaluateDynamicObjectLighting()"
+      ],
+      "notes": "Serves dynamic characters/VFX (SH9 in P2) and Zorah micro-instances; decouples static VLM from dynamic object environment lighting."
+    },
+    {
+      "id": "IrradianceProbeGrid",
+      "name": "IrradianceProbeGrid",
+      "layer": "Model_BakedGI_Runtime",
+      "kind": "class",
+      "status": "new",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/BakedGI/IrradianceProbeGrid.h",
+        "MiniEngine/Model/BakedGI/IrradianceProbeGrid.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class IrradianceProbeGrid",
+        "m_Sh9ProbeBuffer"
+      ],
+      "inherits": [],
+      "fields": [
+        "-StructuredBuffer m_Sh9ProbeBuffer",
+        "-Texture2D m_ChebyshevDepthAtlas_P3",
+        "-Vector3 m_GridOrigin",
+        "-Vector3 m_CellSpacing"
+      ],
+      "methods": [
+        "+UploadSh9Grid(data)",
+        "+BindShaderResources(binder)"
+      ],
+      "notes": "Promoted to P2: 3D SH9 irradiance grid for dynamic characters; Chebyshev visibility depth atlas added in P3."
+    },
+    {
+      "id": "LocalReflectionProbeArray",
+      "name": "LocalReflectionProbeArray",
+      "layer": "Model_BakedGI_Runtime",
+      "kind": "class",
+      "status": "new",
+      "phase": "P3",
+      "files": [
+        "MiniEngine/Model/BakedGI/LocalReflectionProbeArray.h",
+        "MiniEngine/Model/BakedGI/LocalReflectionProbeArray.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class LocalReflectionProbeArray",
+        "m_SpecularCubeArrayBC6H"
+      ],
+      "inherits": [],
+      "fields": [
+        "-TextureRef m_SpecularCubeArrayBC6H",
+        "-StructuredBuffer m_ParallaxBounds"
+      ],
+      "methods": [
+        "+UploadCubeArray(data)",
+        "+BindShaderResources(binder)"
+      ],
+      "notes": "P3 enhancement: parallax-corrected local specular reflection probes pre-integrated via existing IBLSpecularLDMapCS."
+    },
+    {
+      "id": "ModelConvert",
+      "name": "ModelConvert",
+      "layer": "Model_OfflineBaker",
+      "kind": "namespace",
+      "status": "modified",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/AssetBuild/ModelConvert.cpp"
+      ],
+      "existing_anchors": [
+        "BuildModel",
+        "FinalizeGeometryPacking",
+        "SaveModel"
+      ],
+      "target_symbols": [
+        "PruneFineLods",
+        "ClassifyLightmapVsProbeInstances"
+      ],
+      "inherits": [],
+      "fields": [
+        "-ToasterCookOptions m_Options"
+      ],
+      "methods": [
+        "+BuildModel(modelData, asset, streamCtx)",
+        "+PruneFineLods(minGeomError)",
+        "+ClassifyLightmapVsProbeInstances()"
+      ],
+      "notes": "100% pure CPU cook; adds target-resolution LOD pruning and large-static VLM vs dynamic/micro-instance Probe classification."
+    },
+    {
+      "id": "MeshletBuilder",
+      "name": "MeshletBuilder",
+      "layer": "Model_OfflineBaker",
+      "kind": "class",
+      "status": "modified",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/AssetBuild/MeshletBuilder.h",
+        "MiniEngine/Model/AssetBuild/MeshletBuilder.cpp"
+      ],
+      "existing_anchors": [
+        "class MeshletBuilder",
+        "BuildVertexLocksByGroups",
+        "BuildGeometry"
+      ],
+      "target_symbols": [
+        "BuildVertexLocksWithLmUvSeams"
+      ],
+      "inherits": [],
+      "fields": [
+        "-int32_t LmUvMinExponent"
+      ],
+      "methods": [
+        "+BuildGeometry(buildArgs)",
+        "+BuildVertexLocksWithLmUvSeams()"
+      ],
+      "notes": "Lock dedicated LM UV chart seams during LOD simplification and serialize LM UV attributes into .mini."
+    },
+    {
+      "id": "LightmapUvGenerator",
+      "name": "LightmapUvGenerator",
+      "layer": "Model_OfflineBaker",
+      "kind": "class",
+      "status": "new",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/AssetBuild/LightmapUvGenerator.h",
+        "MiniEngine/Model/AssetBuild/LightmapUvGenerator.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class LightmapUvGenerator",
+        "GenerateNonOverlappingLmUv",
+        "PackMortonAlignedCharts"
+      ],
+      "inherits": [],
+      "fields": [
+        "-uint32_t m_TileBorderPx = 4",
+        "-float m_TexelsPerMeter"
+      ],
+      "methods": [
+        "+GenerateMeshPrimitivesLmUv(inputs, outputs, grid) bool",
+        "+PackInstanceRectsToAtlas(areas, atlasRes, gutter, outXforms) bool",
+        "+GenerateNonOverlappingLmUv(meshData) bool"
+      ],
+      "notes": "CRITICAL P2 GAP FILL: generates deterministic per-mesh non-overlapping LM UV charts (written to .mini PSO_HAS_LM_UV) and area-proportional instance transforms (v2 .vlm.lut.bin) with 4px gutters."
+    },
+    {
+      "id": "ProxyBvhBuilder",
+      "name": "ProxyBvhBuilder",
+      "layer": "Model_OfflineBaker",
+      "kind": "class",
+      "status": "new",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/Baker/ProxyBvhBuilder.h",
+        "MiniEngine/Model/Baker/ProxyBvhBuilder.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class ProxyBvhBuilder",
+        "Build4WideSahBlas",
+        "BuildInstancedTlas"
+      ],
+      "inherits": [],
+      "fields": [
+        "-vector~Bvh4Node~ m_TlasNodes",
+        "-vector~Bvh4Blas~ m_BlasList"
+      ],
+      "methods": [
+        "+ExtractProxyLodFromMini(miniPath, targetErr)",
+        "+Build4WideSahBlas(mesh, splitBudget030)",
+        "+BuildInstancedTlas(instances)"
+      ],
+      "notes": "Adapts C:\\virtualLightmaps 4-wide SAH BVH + 30% triangle pre-splitting into multi-BLAS + TLAS over .mini proxy LODs."
+    },
+    {
+      "id": "IGpuRayTracer",
+      "name": "IGpuRayTracer",
+      "layer": "Model_OfflineBaker",
+      "kind": "interface",
+      "status": "interface",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/Baker/IGpuRayTracer.h"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class IGpuRayTracer",
+        "QueryCaps",
+        "BuildAccelStructure",
+        "ReleaseAccelStructure",
+        "DispatchRayBatch"
+      ],
+      "inherits": [],
+      "fields": [],
+      "methods": [
+        "+QueryCaps() RayTracerCaps*",
+        "+BuildAccelStructure(tlas, blasList, mipTails)* bool",
+        "+ReleaseAccelStructure()* void",
+        "+DispatchRayBatch(ctx, rayQueue, hitQueue)* void"
+      ],
+      "notes": "Full lifecycle interface for headless GPU raytracing (Compute BVH baseline + optional P3 DXR)."
+    },
+    {
+      "id": "ComputeBvhRayTracer",
+      "name": "ComputeBvhRayTracer",
+      "layer": "Model_OfflineBaker",
+      "kind": "class",
+      "status": "new",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/Baker/ComputeBvhRayTracer.h",
+        "MiniEngine/Model/Baker/ComputeBvhRayTracer.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class ComputeBvhRayTracer",
+        "QueryCaps",
+        "BuildAccelStructure",
+        "ReleaseAccelStructure",
+        "DispatchRayBatch"
+      ],
+      "inherits": [
+        "IGpuRayTracer"
+      ],
+      "fields": [
+        "-ComputePSO m_Trace4WideBvhPSO",
+        "-uint32_t m_MaxMicroBatchMs = 150",
+        "-uint32_t m_CurrentChunkRays = 32768",
+        "-bool m_GpuCircuitBroken"
+      ],
+      "methods": [
+        "+QueryCaps() override",
+        "+BuildAccelStructure(tlas, blasList, mipTails) override",
+        "+ReleaseAccelStructure() override",
+        "+DispatchRayBatch(ctx, rayQueue, hitQueue) override"
+      ],
+      "notes": "SM 6.2 Compute 4-wide BVH ray tracer with fixed <=64K ray GPU window, per-chunk Flush(true), dynamic m_MaxMicroBatchMs throttling, and OpenMP CPU fallback."
+    },
+    {
+      "id": "DxrRayQueryTracer",
+      "name": "DxrRayQueryTracer",
+      "layer": "Model_OfflineBaker",
+      "kind": "class",
+      "status": "new",
+      "phase": "P3",
+      "files": [
+        "MiniEngine/Model/Baker/DxrRayQueryTracer.h",
+        "MiniEngine/Model/Baker/DxrRayQueryTracer.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class DxrRayQueryTracer",
+        "DispatchRayBatch"
+      ],
+      "inherits": [
+        "IGpuRayTracer"
+      ],
+      "fields": [
+        "-ComputePSO m_InlineRayQueryPSO"
+      ],
+      "methods": [
+        "+QueryCaps() override",
+        "+BuildAccelStructure(tlas, blasList, mipTails) override",
+        "+ReleaseAccelStructure() override",
+        "+DispatchRayBatch(ctx, rayQueue, hitQueue) override"
+      ],
+      "notes": "P3 optional fast path for SM 6.5+ DXR Tier 1.1 hardware; strictly gated outside SM 6.2 path."
+    },
+    {
+      "id": "VirtualLightmapBaker",
+      "name": "VirtualLightmapBaker",
+      "layer": "Model_OfflineBaker",
+      "kind": "class",
+      "status": "new",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/Baker/VirtualLightmapBaker.h",
+        "MiniEngine/Model/Baker/VirtualLightmapBaker.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class VirtualLightmapBaker",
+        "BakeMegaTextureTiles",
+        "DenoiseAndDilateCharts"
+      ],
+      "inherits": [],
+      "fields": [
+        "-IGpuRayTracer* m_RayTracer",
+        "-ColorBuffer m_Fp32AccumBuffer",
+        "-float m_ConvergenceVarianceEps"
+      ],
+      "methods": [
+        "+BakeFeedCacheBounces(ctx)",
+        "+BakeMegaTextureTiles(ctx, charts)",
+        "+DenoiseAndDilateCharts()",
+        "+PruneFlatTilesToStaticMinMip()",
+        "+ExportNyxVtAndManifest()"
+      ],
+      "notes": "Offline FP32 accumulation + Feed Cache multi-bounce + variance convergence + bilateral/seam denoise + 4px gutter dilation + DirectXTex BC6H/BC7 export."
+    },
+    {
+      "id": "PathTracedProbeBaker",
+      "name": "PathTracedProbeBaker",
+      "layer": "Model_OfflineBaker",
+      "kind": "class",
+      "status": "new",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/Baker/PathTracedProbeBaker.h",
+        "MiniEngine/Model/Baker/PathTracedProbeBaker.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "class PathTracedProbeBaker",
+        "BakeIrradianceSh9Grid"
+      ],
+      "inherits": [],
+      "fields": [
+        "-IGpuRayTracer* m_RayTracer"
+      ],
+      "methods": [
+        "+RelocateTrappedProbes()",
+        "+BakeIrradianceSh9Grid(feedCache)",
+        "+BakeChebyshevAndReflectionProbes_P3()",
+        "+ExportProbeArchive(outPath)"
+      ],
+      "notes": "Shares BVH & Feed Cache with VLM baker; outputs SH9 grid in P2 and Chebyshev + LocalReflectionProbes in P3."
+    },
+    {
+      "id": "MitsubaValidator",
+      "name": "MitsubaValidator",
+      "layer": "Model_OfflineBaker",
+      "kind": "namespace",
+      "status": "retained",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Tools/MitsubaValidation/compare.py"
+      ],
+      "existing_anchors": [
+        "compare_images",
+        "ssim"
+      ],
+      "target_symbols": [
+        "compare_images"
+      ],
+      "inherits": [],
+      "fields": [],
+      "methods": [
+        "+compare_images(image_a_path, image_b_path, mode)"
+      ],
+      "notes": "Existing HDR MAE/PSNR/SSIM comparison harness used for P2 ground-truth lighting regression."
+    }
+  ],
+  "edges": [
+    { "from": "SceneViewer", "to": "GraphicsCore", "type": "uses", "label": "Initialize()" },
+    { "from": "SceneViewer", "to": "LightingPolicy", "type": "composes", "label": "manages mode" },
+    { "from": "SceneViewer", "to": "SceneManifest", "type": "uses", "label": "validates bake" },
+    { "from": "SceneViewer", "to": "Renderer", "type": "uses", "label": "renders frame" },
+    { "from": "SceneViewer", "to": "VirtualLightmapSystem", "type": "uses", "label": "Baked/Hybrid VLM" },
+    { "from": "SceneViewer", "to": "ProbeVolumeSystem", "type": "uses", "label": "dynamic SH probes" },
+    { "from": "NyxBakerCLI", "to": "GraphicsCore", "type": "uses", "label": "InitializeHeadless()" },
+    { "from": "NyxBakerCLI", "to": "ModelConvert", "type": "uses", "label": "cook-mesh (CPU)" },
+    { "from": "NyxBakerCLI", "to": "VirtualLightmapBaker", "type": "uses", "label": "bake-lighting" },
+    { "from": "NyxBakerCLI", "to": "PathTracedProbeBaker", "type": "uses", "label": "bake-probes" },
+    { "from": "GraphicsCore", "to": "DeviceCaps", "type": "composes", "label": "probes GPU tier" },
+    { "from": "GraphicsCore", "to": "GpuMemory", "type": "composes", "label": "D3D12MA pools" },
+    { "from": "GraphicsCore", "to": "SimdPlatform", "type": "uses", "label": "x64 / ARM64" },
+    { "from": "ProgramManager", "to": "IShaderBackend", "type": "composes", "label": "runtime / DXIL" },
+    { "from": "ProgramManager", "to": "ProgramBinder", "type": "uses", "label": "reflection/RS" },
+    { "from": "Renderer", "to": "ProgramManager", "type": "uses", "label": "SM 6.2 / 6.6" },
+    { "from": "Renderer", "to": "LightingPolicy", "type": "uses", "label": "mode branches" },
+    { "from": "Renderer", "to": "DynamicLocalLightArray", "type": "uses", "label": "Hybrid CBV lights" },
+    { "from": "Renderer", "to": "IDagCuller", "type": "composes", "label": "cull backend" },
+    { "from": "Renderer", "to": "IVisBufferRasterizer", "type": "composes", "label": "vis rasterizer" },
+    { "from": "Renderer", "to": "IShadowBackend", "type": "composes", "label": "shadow backend" },
+    { "from": "Renderer", "to": "ObjectVelocityPass", "type": "uses", "label": "resolve + velocity" },
+    { "from": "Renderer", "to": "GeometryStreaming", "type": "uses", "label": "VG chunks" },
+    { "from": "Renderer", "to": "TextureStreaming", "type": "uses", "label": "VT streaming" },
+    { "from": "Renderer", "to": "Reconstruction", "type": "uses", "label": "upscale/AA" },
+    { "from": "Reconstruction", "to": "SpatialUpscalerBackend", "type": "composes", "label": "Compatibility tier" },
+    { "from": "TextureStreaming", "to": "IVtSystem", "type": "composes", "label": "Full vs Toaster" },
+    { "from": "TextureStreaming", "to": "NyxVtContainer", "type": "uses", "label": "reads .nyxvt v2" },
+    { "from": "VirtualLightmapSystem", "to": "NyxVtContainer", "type": "uses", "label": "lockstep BC6H+BC7" },
+    { "from": "VirtualLightmapSystem", "to": "TextureStreaming", "type": "uses", "label": "registers VLM" },
+    { "from": "ProbeVolumeSystem", "to": "IrradianceProbeGrid", "type": "composes", "label": "SH9 P2" },
+    { "from": "ProbeVolumeSystem", "to": "LocalReflectionProbeArray", "type": "composes", "label": "IBL P3" },
+    { "from": "ObjectVelocityPass", "to": "VirtualLightmapSystem", "type": "uses", "label": "samples VLM" },
+    { "from": "ObjectVelocityPass", "to": "ProbeVolumeSystem", "type": "uses", "label": "samples probes" },
+    { "from": "ModelConvert", "to": "MeshletBuilder", "type": "uses", "label": "LOD + UV seams" },
+    { "from": "ModelConvert", "to": "LightmapUvGenerator", "type": "uses", "label": "dedicated LM UV" },
+    { "from": "VirtualLightmapBaker", "to": "ProxyBvhBuilder", "type": "uses", "label": "4-wide BVH" },
+    { "from": "VirtualLightmapBaker", "to": "IGpuRayTracer", "type": "uses", "label": "ray batches" },
+    { "from": "VirtualLightmapBaker", "to": "DirectXTexBcEncoder", "type": "uses", "label": "D3D11/CPU BC" },
+    { "from": "VirtualLightmapBaker", "to": "NyxVtContainer", "type": "produces", "label": "writes VLM .nyxvt" },
+    { "from": "VirtualLightmapBaker", "to": "SceneManifest", "type": "produces", "label": "writes hashes" },
+    { "from": "PathTracedProbeBaker", "to": "ProxyBvhBuilder", "type": "uses", "label": "shares BVH" },
+    { "from": "PathTracedProbeBaker", "to": "IGpuRayTracer", "type": "uses", "label": "shares tracer" },
+    { "from": "VirtualLightmapBaker", "to": "MitsubaValidator", "type": "uses", "label": "MAE/SSIM check" },
+    { "from": "DirectXTexBcEncoder", "to": "ProgressReporter", "type": "uses", "label": "cook-vt / VLM progress" },
+    { "from": "VirtualLightmapBaker", "to": "ProgressReporter", "type": "uses", "label": "Stage 2/3 progress" },
+    { "from": "PathTracedProbeBaker", "to": "ProgressReporter", "type": "uses", "label": "probe bake progress" },
+    { "from": "NyxBakerCLI", "to": "ProgressReporter", "type": "uses", "label": "CLI progress" },
+    { "from": "NyxBakerCLI", "to": "SceneViewer", "type": "forbids", "label": "no window/UI loop" },
+    { "from": "ModelConvert", "to": "GraphicsCore", "type": "forbids", "label": "cook-mesh is pure CPU" },
+    { "from": "ProgramBinder", "to": "RuntimeSlangBackend", "type": "forbids", "label": "no slang.h in binder" },
+    { "from": "ToasterSoftwareVtSystem", "to": "FullHardwareVtSystem", "type": "forbids", "label": "no HW Feedback or TiledResources" },
+    { "from": "VertexPullingVisRasterizer", "to": "MeshShaderVisRasterizer", "type": "forbids", "label": "no MeshShader/64b atomic/ExportDepth" }
+  ],
+  "invariants": [
+    {
+      "id": "INV-001",
+      "phase": "P0",
+      "title": "Dead zlib-msvc-x64 dependency removed",
+      "type": "forbidden_pattern_in_files",
+      "files": [
+        "MiniEngine/SceneViewer/packages.config",
+        "MiniEngine/SceneViewer/SceneViewer.vcxproj",
+        "MiniEngine/Tests/Tests.vcxproj"
+      ],
+      "pattern": "zlib-msvc-x64|zlibstatic\\.lib",
+      "remediation": "Remove dead zlib-msvc-x64 / zlibstatic.lib references (FileUtility.cpp already migrated to lz4)."
+    },
+    {
+      "id": "INV-002",
+      "phase": "P0",
+      "title": "ProgramBinder decoupled from slang.h",
+      "type": "forbidden_pattern_in_files",
+      "files": [
+        "MiniEngine/Core/ShaderCompiler/ProgramBinder.cpp",
+        "MiniEngine/Core/ShaderCompiler/ProgramBinder.h"
+      ],
+      "pattern": "#\\s*include\\s*[<\\\"]slang\\.h[>\\\"]",
+      "remediation": "Replace slang::TypeReflection::ScalarType in ProgramBinder.cpp with engine-owned ProgramScalarType."
+    },
+    {
+      "id": "INV-003",
+      "phase": "P0",
+      "title": "No raw x86 SIMD intrinsics outside SimdPlatform.h",
+      "type": "forbidden_pattern_in_globs",
+      "globs": [
+        "MiniEngine/Core/**/*.h",
+        "MiniEngine/Core/**/*.cpp",
+        "MiniEngine/Core/**/*.inl",
+        "MiniEngine/Model/**/*.h",
+        "MiniEngine/Model/**/*.cpp"
+      ],
+      "exclude_files": [
+        "MiniEngine/Core/Math/SimdPlatform.h"
+      ],
+      "pattern": "#\\s*include\\s*<(immintrin|emmintrin|xmmintrin|smmintrin)\\.h>|\\b(_mm_[a-zA-Z0-9_]+|_mm256_[a-zA-Z0-9_]+)\\b",
+      "remediation": "Migrate SSE/AVX/F16C intrinsics to DirectXMath or SimdPlatform.h portable wrappers."
+    },
+    {
+      "id": "INV-004",
+      "phase": "P0",
+      "title": "Headless initialization & CPU AssetBuild isolation",
+      "type": "composite",
+      "forbidden_globs": [
+        "MiniEngine/Model/AssetBuild/*.cpp",
+        "MiniEngine/Model/AssetBuild/*.h"
+      ],
+      "forbidden_pattern": "\\b(Display::|ImGui::|GameCore::|g_hWnd|IDXGISwapChain)\\b",
+      "required_files_symbols": [
+        {
+          "file": "MiniEngine/Core/RHI/GraphicsCore.h",
+          "pattern": "InitializeHeadless\\s*\\("
+        }
+      ],
+      "remediation": "Ensure AssetBuild never touches window/Display/ImGui and add Graphics::InitializeHeadless() in GraphicsCore.h."
+    },
+    {
+      "id": "INV-005",
+      "phase": "P1",
+      "title": ".mini 256 KiB page size preserved",
+      "type": "required_pattern_in_file",
+      "file": "MiniEngine/Model/Scene/Model.h",
+      "pattern": "kPageSizeInBytes\\s*=\\s*256u\\s*\\*\\s*1024u",
+      "remediation": "Keep kPageSizeInBytes = 256 KiB intact for .mini compatibility; only adjust kChunkSizeInBytes (8-16 MiB)."
+    },
+    {
+      "id": "INV-006",
+      "phase": "P1",
+      "title": "SM 6.2 shader compliance in shared & Toaster shaders",
+      "type": "forbidden_pattern_in_files",
+      "files": [
+        "MiniEngine/Model/Shaders/Common/GeometryCommon.slang",
+        "MiniEngine/Model/Shaders/VirtualGeometry/BfsDagCull.slang",
+        "MiniEngine/Model/Shaders/VirtualGeometry/VBufferVS.slang"
+      ],
+      "pattern": "\\buint64_t\\b|\\[shader\\(\\s*\\\"(mesh|amplification)\\\"\\s*\\)\\]|FeedbackTexture2D|RWTexture2D\\s*<\\s*uint64_t\\s*>|while\\s*\\(\\s*true\\s*\\)",
+      "remediation": "Use pure 32-bit triangle unpacking in GeometryCommon.slang; ensure BfsDagCull & VBufferVS avoid SM 6.5/6.6 features and while(true)."
+    },
+    {
+      "id": "INV-007",
+      "phase": "P1",
+      "title": "Downstream ObjectVelocity adapted for 32-bit VisBuffer + HW Depth",
+      "type": "required_pattern_in_file",
+      "file": "MiniEngine/Model/Shaders/VirtualGeometry/ObjectVelocity.slang",
+      "pattern": "g_SceneDepth|VISBUFFER_32BIT",
+      "remediation": "Update ObjectVelocity.slang so SM 6.2 mode reads depth from g_SceneDepth instead of Texture2D<uint2> g_VBuffer.y."
+    },
+    {
+      "id": "INV-008",
+      "phase": "P1",
+      "title": "Hybrid mode avoids 4K FillLightGrid via CBV DynamicLocalLightArray",
+      "type": "required_pattern_in_file",
+      "file": "MiniEngine/Model/Shaders/Lighting/DeferredLighting.slang",
+      "pattern": "DynamicLocalLight|HYBRID_DYNAMIC_LIGHTS",
+      "remediation": "Evaluate up to 16 unshadowed dynamic local lights directly from CBV in DeferredLighting.slang when in Hybrid mode."
+    },
+    {
+      "id": "INV-009",
+      "phase": "P2",
+      "title": "Dual-shadow min() composition & dedicated LM UV closure",
+      "type": "required_pattern_in_file",
+      "file": "MiniEngine/Model/Shaders/Lighting/DeferredLighting.slang",
+      "pattern": "min\\s*\\(.*StaticSunVis|StaticSunVis.*min\\s*\\(",
+      "remediation": "Combine static VLM sun visibility and dynamic-caster CSM via min(StaticSunVis, DynamicSunVis) to prevent double-darkening."
+    }
+  ]
+}

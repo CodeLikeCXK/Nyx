@@ -1,9 +1,11 @@
 #include "TextureStreaming.h"
+#include "ToasterSoftwareVtSystem.h"
 
 #include "Model.h"
 #include "Renderer.h"
 #include "CommandContext.h"
 #include "CommandListManager.h"
+#include "DeviceCaps.h"
 #include "EngineTuning.h"
 #include "GraphicsCore.h"
 #include "Math/Common.h"
@@ -40,7 +42,8 @@ namespace TextureStreaming
         constexpr uint32_t kDefaultMaxFeedbackTexturesPerFrame = 256u;
         constexpr uint32_t kMaxTileRelocationsPerFrame = 64u;         // 4 MiB GPU scratch buffer (64 * 64 KiB)
         constexpr uint32_t kPass1MaxTilesPerTexture = 32u;            // Prevents 1 texture from starving coarser mips
-        constexpr uint32_t kUploadStagingSlotCount = 1536u;           // 96 MiB persistently mapped upload staging ring
+        constexpr uint32_t kUploadStagingSlotCount = 1536u;           // 96 MiB persistently mapped upload staging ring on discrete Full tier
+        constexpr uint32_t kUmaUploadStagingSlotCount = 64u;          // 4 MiB upload staging ring on UMA / Compatibility tier
         constexpr float    kMaxAdaptiveMipBias = 4.0f;
         constexpr uint32_t kFailedTileRetryCooldownFrames = 30u;
 
@@ -1357,7 +1360,10 @@ namespace TextureStreaming
 
                 // Allocate a persistently mapped upload staging ring so IO workers stage aligned tiles off the main thread.
                 {
-                    const UINT64 ringBytes = static_cast<UINT64>(kUploadStagingSlotCount) * kTileStagingBufferBytes;
+                    const uint32_t stagingSlots = Graphics::GetDeviceCaps().IsUMA
+                        ? kUmaUploadStagingSlotCount
+                        : kUploadStagingSlotCount;
+                    const UINT64 ringBytes = static_cast<UINT64>(stagingSlots) * kTileStagingBufferBytes;
                     const D3D12_RESOURCE_DESC ringDesc = CD3DX12_RESOURCE_DESC::Buffer(ringBytes);
                     Microsoft::WRL::ComPtr<D3D12MA::Allocation> ringAlloc;
                     Microsoft::WRL::ComPtr<ID3D12Resource> ringBuf;
@@ -1378,9 +1384,9 @@ namespace TextureStreaming
                         {
                             UploadStagingBuffer.Attach(ringBuf.Detach(), ringAlloc.Detach(), D3D12_RESOURCE_STATE_GENERIC_READ);
                             UploadStagingPtr = static_cast<uint8_t*>(mapped);
-                            FreeUploadSlots.resize(kUploadStagingSlotCount);
-                            for (uint32_t i = 0u; i < kUploadStagingSlotCount; ++i)
-                                FreeUploadSlots[i] = kUploadStagingSlotCount - 1u - i;
+                            FreeUploadSlots.resize(stagingSlots);
+                            for (uint32_t i = 0u; i < stagingSlots; ++i)
+                                FreeUploadSlots[i] = stagingSlots - 1u - i;
                         }
                     }
                 }
@@ -2268,7 +2274,15 @@ namespace TextureStreaming
 
         bool s_CheckedVtCommandLine = false;
         TextureStreamer s_Streamer;
+        std::unique_ptr<IVtSystem> s_VtSystem;
+        std::vector<LockstepVlmRegistration> s_RegisteredVlmStacks;
+        uint32_t s_UploadRingBytes = kUploadStagingSlotCount * kTileStagingBufferBytes;
         uint64_t s_NextSceneGeneration = 1u;
+        bool s_SwVtActive = false;
+        uint32_t s_SwVtResidentTextures = 0u;
+        uint32_t s_SwVtResidentTiles = 0u;
+        uint32_t s_SwVtCapacityTiles = 0u;
+        uint64_t s_SwVtPoolBytes = 0ull;
 
         void EnsureVtCommandLineApplied()
         {
@@ -2289,6 +2303,84 @@ namespace TextureStreaming
         return static_cast<bool>(s_EnableVirtualTexturing);
     }
 
+    void FullHardwareVtSystem::Initialize(const Model& model, const Graphics::DeviceCaps& caps)
+    {
+        (void)caps;
+        InitializeSceneStreaming(model);
+    }
+
+    void FullHardwareVtSystem::Shutdown()
+    {
+        EndSceneStreaming();
+    }
+
+    bool FullHardwareVtSystem::BeginFeedbackCapture(CommandContext& ctx)
+    {
+        return s_Streamer.Initialized && s_Streamer.Collector.BeginCapture(ctx, Renderer::s_TextureHeap.GetHeapPointer());
+    }
+
+    bool FullHardwareVtSystem::ResolveFeedbackAndStream(CommandContext& ctx)
+    {
+        const bool resolved = s_Streamer.Initialized && s_Streamer.Collector.ResolveCapture(ctx);
+        UpdateSceneStreaming(ctx);
+        return resolved;
+    }
+
+    bool FullHardwareVtSystem::MapLockstepTilePair(uint32_t pairId, uint32_t mip, uint32_t tileIdx)
+    {
+        (void)pairId;
+        (void)mip;
+        (void)tileIdx;
+        return s_Streamer.Initialized;
+    }
+
+    void SetVtSystemBackend(const Graphics::DeviceCaps& caps)
+    {
+        const bool hardwareVtCapable =
+            (caps.Tier == Graphics::FeatureTier::Full) &&
+            AreVirtualTextureTiersSupported(caps.TiledResourcesTier, caps.SamplerFeedbackTier);
+
+        const bool alreadyMatches =
+            s_VtSystem &&
+            (hardwareVtCapable
+                ? (dynamic_cast<FullHardwareVtSystem*>(s_VtSystem.get()) != nullptr)
+                : (dynamic_cast<ToasterSoftwareVtSystem*>(s_VtSystem.get()) != nullptr));
+
+        if (!alreadyMatches)
+        {
+            if (s_VtSystem)
+                s_VtSystem->Shutdown();
+
+            if (hardwareVtCapable)
+                s_VtSystem = std::make_unique<FullHardwareVtSystem>();
+            else
+                s_VtSystem = std::make_unique<ToasterSoftwareVtSystem>();
+        }
+
+        s_UploadRingBytes = (caps.IsUMA || caps.Tier == Graphics::FeatureTier::Compatibility)
+            ? (kUmaUploadStagingSlotCount * kTileStagingBufferBytes)
+            : (kUploadStagingSlotCount * kTileStagingBufferBytes);
+    }
+
+    IVtSystem* GetActiveVtSystem()
+    {
+        return s_VtSystem.get();
+    }
+
+    bool RegisterLockstepVlmStack(const LockstepVlmRegistration& vlm)
+    {
+        for (LockstepVlmRegistration& existing : s_RegisteredVlmStacks)
+        {
+            if (existing.PairId == vlm.PairId)
+            {
+                existing = vlm;
+                return true;
+            }
+        }
+        s_RegisteredVlmStacks.push_back(vlm);
+        return true;
+    }
+
     void InitializeSceneStreaming(const Model& model)
     {
         EnsureVtCommandLineApplied();
@@ -2303,8 +2395,36 @@ namespace TextureStreaming
         if (sparseTextures.empty() || model.m_VtContainer == nullptr)
         {
             if (s_Streamer.Initialized) s_Streamer.ResetScene(s_Streamer.SceneGeneration + 1u);
+
+            s_SwVtActive = false;
+            if (model.m_VtContainer != nullptr)
+            {
+                if (!s_VtSystem)
+                    SetVtSystemBackend(Graphics::GetDeviceCaps());
+                if (auto* swVt = dynamic_cast<ToasterSoftwareVtSystem*>(s_VtSystem.get()))
+                {
+                    swVt->Initialize(model, Graphics::GetDeviceCaps());
+                    uint32_t validTexCount = 0u;
+                    for (const auto& t : model.textures)
+                    {
+                        if (t.IsValid())
+                            ++validTexCount;
+                    }
+                    const uint64_t poolBytes = swVt->GetVlmPoolBytes();
+                    s_SwVtResidentTextures = validTexCount;
+                    s_SwVtCapacityTiles = swVt->GetVlmCapacityTiles();
+                    s_SwVtResidentTiles = swVt->GetResidentVlmTiles();
+                    s_SwVtPoolBytes = poolBytes;
+                    s_SwVtActive = true;
+                    Utility::Printf(
+                        "TextureStreaming: ToasterSoftwareVtSystem active (%u resident .nyxvt textures, pool=%.1f MiB)\n",
+                        validTexCount,
+                        static_cast<double>(poolBytes) / (1024.0 * 1024.0));
+                }
+            }
             return;
         }
+        s_SwVtActive = false;
 
         const uint32_t uploads = static_cast<uint32_t>(std::max<int32_t>(1, s_VtMaxUploadsPerFrame));
         const uint32_t maxFeedback = static_cast<uint32_t>(std::max<int32_t>(0, s_VtMaxFeedbackTexturesPerFrame));
@@ -2344,11 +2464,22 @@ namespace TextureStreaming
 
     void EndSceneStreaming()
     {
+        s_SwVtActive = false;
         if (s_Streamer.Initialized)
             s_Streamer.ResetScene(s_Streamer.SceneGeneration + 1u);
     }
 
-    void Shutdown() { s_Streamer.Shutdown(); }
+    void Shutdown()
+    {
+        s_SwVtActive = false;
+        if (s_VtSystem)
+        {
+            s_VtSystem->Shutdown();
+            s_VtSystem.reset();
+        }
+        s_RegisteredVlmStacks.clear();
+        s_Streamer.Shutdown();
+    }
 
     bool UpdateSceneStreaming(CommandContext& ctx)
     {
@@ -2363,16 +2494,72 @@ namespace TextureStreaming
 
     bool BeginSceneFeedbackCapture(CommandContext& ctx)
     {
-        return s_Streamer.Initialized && s_Streamer.Collector.BeginCapture(ctx, Renderer::s_TextureHeap.GetHeapPointer());
+        if (s_Streamer.Initialized)
+            return s_Streamer.Collector.BeginCapture(ctx, Renderer::s_TextureHeap.GetHeapPointer());
+        if (s_VtSystem)
+        {
+            auto* swVt = dynamic_cast<ToasterSoftwareVtSystem*>(s_VtSystem.get());
+            if (s_SwVtActive || (swVt != nullptr && swVt->IsVlmActive()))
+                return s_VtSystem->BeginFeedbackCapture(ctx);
+        }
+        return false;
     }
 
     bool ResolveSceneFeedbackCapture(CommandContext& ctx)
     {
-        return s_Streamer.Initialized && s_Streamer.Collector.ResolveCapture(ctx);
+        if (s_Streamer.Initialized)
+            return s_Streamer.Collector.ResolveCapture(ctx);
+        if (s_VtSystem)
+        {
+            auto* swVt = dynamic_cast<ToasterSoftwareVtSystem*>(s_VtSystem.get());
+            if (s_SwVtActive || (swVt != nullptr && swVt->IsVlmActive()))
+                return s_VtSystem->ResolveFeedbackAndStream(ctx);
+        }
+        return false;
     }
 
-    void CommitSceneStreamingFrame(uint64_t fenceValue) { s_Streamer.CommitFrame(fenceValue); }
+    void CommitSceneStreamingFrame(uint64_t fenceValue)
+    {
+        s_Streamer.CommitFrame(fenceValue);
+        if (auto* swVt = dynamic_cast<ToasterSoftwareVtSystem*>(s_VtSystem.get()))
+            swVt->NotifyFrameSubmitted(fenceValue);
+    }
     uint32_t GetUploadVersion() { return s_Streamer.UploadVersion.load(std::memory_order_relaxed); }
+
+    bool AttachVlmContainer(const std::shared_ptr<Graphics::NyxVtContainer>& container)
+    {
+        if (!s_VtSystem)
+            s_VtSystem = std::make_unique<ToasterSoftwareVtSystem>();
+        auto* swVt = dynamic_cast<ToasterSoftwareVtSystem*>(s_VtSystem.get());
+        if (swVt == nullptr)
+            return false;
+        const bool attached = swVt->AttachVlmContainer(container);
+        if (attached)
+        {
+            s_SwVtActive = true;
+            s_SwVtResidentTiles = swVt->GetResidentVlmTiles();
+            s_SwVtCapacityTiles = swVt->GetVlmCapacityTiles();
+            s_SwVtPoolBytes = swVt->GetVlmPoolBytes();
+        }
+        return attached;
+    }
+
+    void DetachVlmContainer()
+    {
+        if (auto* swVt = dynamic_cast<ToasterSoftwareVtSystem*>(s_VtSystem.get()))
+            swVt->DetachVlmContainer();
+    }
+
+    void TransitionVlmResourcesToShaderResource(CommandContext& ctx)
+    {
+        if (auto* swVt = dynamic_cast<ToasterSoftwareVtSystem*>(s_VtSystem.get()))
+            swVt->TransitionVlmResourcesToShaderResource(ctx);
+    }
+
+    ToasterSoftwareVtSystem* GetToasterSoftwareVtSystem()
+    {
+        return dynamic_cast<ToasterSoftwareVtSystem*>(s_VtSystem.get());
+    }
 
     float GetAdaptiveMipBias()
     {
@@ -2383,7 +2570,28 @@ namespace TextureStreaming
     {
         StreamingStats stats{};
         if (!s_Streamer.Initialized)
+        {
+            auto* swVt = dynamic_cast<ToasterSoftwareVtSystem*>(s_VtSystem.get());
+            if (s_SwVtActive || (swVt != nullptr && swVt->IsVlmActive()))
+            {
+                stats.Initialized = true;
+                if (swVt != nullptr && swVt->IsVlmActive())
+                {
+                    stats.ResidentTiles = swVt->GetResidentVlmTiles();
+                    stats.ActiveHeaps = 1u;
+                    stats.CapacityTiles = swVt->GetVlmCapacityTiles();
+                    stats.PoolBytes = swVt->GetVlmPoolBytes();
+                }
+                else
+                {
+                    stats.ResidentTiles = s_SwVtResidentTiles;
+                    stats.ActiveHeaps = 1u;
+                    stats.CapacityTiles = s_SwVtCapacityTiles;
+                    stats.PoolBytes = s_SwVtPoolBytes;
+                }
+            }
             return stats;
+        }
         stats.Initialized = true;
         stats.ResidentTiles = s_Streamer.AllocatedTiles;
         stats.ActiveHeaps = s_Streamer.ActiveHeapCount;

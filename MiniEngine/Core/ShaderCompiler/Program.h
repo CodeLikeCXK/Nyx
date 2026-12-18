@@ -19,6 +19,8 @@
 class Program
 {
     friend class ProgramManager;
+    friend class RuntimeSlangBackend;
+    friend class PrecompiledDxilBackend;
 
 public:
     struct Bytecode

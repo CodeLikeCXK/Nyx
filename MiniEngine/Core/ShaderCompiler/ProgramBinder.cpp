@@ -11,9 +11,9 @@
 #include "ProgramBinder.h"
 
 #include "CommandContext.h"
-#include "slang.h"
 
 #include <array>
+#include <cstring>
 
 namespace
 {
@@ -33,19 +33,19 @@ namespace
         }
     }
 
-    uint32_t GetScalarTypeValue(slang::TypeReflection::ScalarType type)
+    uint32_t GetScalarTypeValue(ProgramScalarType type)
     {
         return static_cast<uint32_t>(type);
     }
 
     const char* ScalarTypeToString(uint32_t scalarType)
     {
-        switch (static_cast<slang::TypeReflection::ScalarType>(scalarType))
+        switch (static_cast<ProgramScalarType>(scalarType))
         {
-        case slang::TypeReflection::ScalarType::Bool: return "bool";
-        case slang::TypeReflection::ScalarType::Int32: return "int32";
-        case slang::TypeReflection::ScalarType::UInt32: return "uint32";
-        case slang::TypeReflection::ScalarType::Float32: return "float32";
+        case ProgramScalarType::Bool: return "bool";
+        case ProgramScalarType::Int32: return "int32";
+        case ProgramScalarType::UInt32: return "uint32";
+        case ProgramScalarType::Float32: return "float32";
         default: return "unsupported";
         }
     }
@@ -78,7 +78,7 @@ void ProgramVar::Set(bool value) const
         m_Binder->SetParameterValue(
             m_ParameterIndex,
             m_Offset,
-            GetScalarTypeValue(slang::TypeReflection::ScalarType::Bool),
+            GetScalarTypeValue(ProgramScalarType::Bool),
             1,
             1,
             &packedValue,
@@ -93,7 +93,7 @@ void ProgramVar::Set(int32_t value) const
         m_Binder->SetParameterValue(
             m_ParameterIndex,
             m_Offset,
-            GetScalarTypeValue(slang::TypeReflection::ScalarType::Int32),
+            GetScalarTypeValue(ProgramScalarType::Int32),
             1,
             1,
             &value,
@@ -108,7 +108,7 @@ void ProgramVar::Set(uint32_t value) const
         m_Binder->SetParameterValue(
             m_ParameterIndex,
             m_Offset,
-            GetScalarTypeValue(slang::TypeReflection::ScalarType::UInt32),
+            GetScalarTypeValue(ProgramScalarType::UInt32),
             1,
             1,
             &value,
@@ -123,7 +123,7 @@ void ProgramVar::Set(float value) const
         m_Binder->SetParameterValue(
             m_ParameterIndex,
             m_Offset,
-            GetScalarTypeValue(slang::TypeReflection::ScalarType::Float32),
+            GetScalarTypeValue(ProgramScalarType::Float32),
             1,
             1,
             &value,
@@ -144,7 +144,7 @@ void ProgramVar::Set(const DirectX::XMINT2& value) const
         m_Binder->SetParameterValue(
             m_ParameterIndex,
             m_Offset,
-            GetScalarTypeValue(slang::TypeReflection::ScalarType::Int32),
+            GetScalarTypeValue(ProgramScalarType::Int32),
             1,
             2,
             packedValue,
@@ -160,7 +160,7 @@ void ProgramVar::Set(const DirectX::XMINT3& value) const
         m_Binder->SetParameterValue(
             m_ParameterIndex,
             m_Offset,
-            GetScalarTypeValue(slang::TypeReflection::ScalarType::Int32),
+            GetScalarTypeValue(ProgramScalarType::Int32),
             1,
             3,
             packedValue,
@@ -176,7 +176,7 @@ void ProgramVar::Set(const DirectX::XMINT4& value) const
         m_Binder->SetParameterValue(
             m_ParameterIndex,
             m_Offset,
-            GetScalarTypeValue(slang::TypeReflection::ScalarType::Int32),
+            GetScalarTypeValue(ProgramScalarType::Int32),
             1,
             4,
             packedValue,
@@ -192,7 +192,7 @@ void ProgramVar::Set(const DirectX::XMUINT2& value) const
         m_Binder->SetParameterValue(
             m_ParameterIndex,
             m_Offset,
-            GetScalarTypeValue(slang::TypeReflection::ScalarType::UInt32),
+            GetScalarTypeValue(ProgramScalarType::UInt32),
             1,
             2,
             packedValue,
@@ -208,7 +208,7 @@ void ProgramVar::Set(const DirectX::XMUINT3& value) const
         m_Binder->SetParameterValue(
             m_ParameterIndex,
             m_Offset,
-            GetScalarTypeValue(slang::TypeReflection::ScalarType::UInt32),
+            GetScalarTypeValue(ProgramScalarType::UInt32),
             1,
             3,
             packedValue,
@@ -224,7 +224,7 @@ void ProgramVar::Set(const DirectX::XMUINT4& value) const
         m_Binder->SetParameterValue(
             m_ParameterIndex,
             m_Offset,
-            GetScalarTypeValue(slang::TypeReflection::ScalarType::UInt32),
+            GetScalarTypeValue(ProgramScalarType::UInt32),
             1,
             4,
             packedValue,
@@ -240,7 +240,7 @@ void ProgramVar::Set(const DirectX::XMFLOAT2& value) const
         m_Binder->SetParameterValue(
             m_ParameterIndex,
             m_Offset,
-            GetScalarTypeValue(slang::TypeReflection::ScalarType::Float32),
+            GetScalarTypeValue(ProgramScalarType::Float32),
             1,
             2,
             packedValue,
@@ -256,7 +256,7 @@ void ProgramVar::Set(const DirectX::XMFLOAT3& value) const
         m_Binder->SetParameterValue(
             m_ParameterIndex,
             m_Offset,
-            GetScalarTypeValue(slang::TypeReflection::ScalarType::Float32),
+            GetScalarTypeValue(ProgramScalarType::Float32),
             1,
             3,
             packedValue,
@@ -272,7 +272,7 @@ void ProgramVar::Set(const DirectX::XMFLOAT4& value) const
         m_Binder->SetParameterValue(
             m_ParameterIndex,
             m_Offset,
-            GetScalarTypeValue(slang::TypeReflection::ScalarType::Float32),
+            GetScalarTypeValue(ProgramScalarType::Float32),
             1,
             4,
             packedValue,
@@ -351,7 +351,7 @@ void ProgramVar::Set(const SlangDescriptorHandle& value) const
         m_Binder->SetParameterValue(
             m_ParameterIndex,
             m_Offset,
-            GetScalarTypeValue(slang::TypeReflection::ScalarType::UInt32),
+            GetScalarTypeValue(ProgramScalarType::UInt32),
             1,
             2,
             packedValue,
@@ -597,7 +597,7 @@ void ProgramBinder::SetParameterMatrix(
 {
     const ProgramParameter* parameter = m_Program.GetReflection().GetParameter(parameterIndex);
     const uint32_t floatScalarType =
-        GetScalarTypeValue(slang::TypeReflection::ScalarType::Float32);
+        GetScalarTypeValue(ProgramScalarType::Float32);
     if (parameter == nullptr || parameter->Kind != ProgramParameterKind::Uniform ||
         parameter->ScalarType != floatScalarType ||
         parameter->RowCount != rowCount ||
@@ -796,13 +796,37 @@ void ProgramBinder::SetRootSignature() const
 void ProgramBinder::Apply()
 {
     const std::vector<ProgramBinding>& bindings = m_Program.GetReflection().GetBindings();
+    uint32_t boundUnboundedMask = 0u;
     for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
     {
+        const ProgramBinding& binding = bindings[bindingIndex];
+        if (binding.IsDescriptorTableBinding() && binding.Count == UINT_MAX && binding.RootIndex < 32u)
+        {
+            const uint32_t bit = 1u << binding.RootIndex;
+            if ((boundUnboundedMask & bit) == 0u)
+            {
+                boundUnboundedMask |= bit;
+                const D3D12_DESCRIPTOR_HEAP_TYPE heapType =
+                    (binding.Kind == ProgramBindingKind::Sampler)
+                    ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+                    : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                if (m_ComputeContext != nullptr)
+                {
+                    if (ID3D12DescriptorHeap* heap = m_ComputeContext->GetCurrentDescriptorHeap(heapType))
+                        m_ComputeContext->SetDescriptorTable(binding.RootIndex, heap->GetGPUDescriptorHandleForHeapStart());
+                }
+                else if (m_GraphicsContext != nullptr)
+                {
+                    if (ID3D12DescriptorHeap* heap = m_GraphicsContext->GetCurrentDescriptorHeap(heapType))
+                        m_GraphicsContext->SetDescriptorTable(binding.RootIndex, heap->GetGPUDescriptorHandleForHeapStart());
+                }
+            }
+        }
+
         UniformBindingData& bindingData = m_UniformData[bindingIndex];
         if (!bindingData.Dirty)
             continue;
 
-        const ProgramBinding& binding = bindings[bindingIndex];
         if (binding.Kind == ProgramBindingKind::ConstantBuffer)
         {
             SetCBV(binding.Name, bindingData.Data.size(), bindingData.Data.data());
@@ -1026,4 +1050,221 @@ void ProgramBinder::SetRootBufferDescriptor(
 
     ASSERT(m_GraphicsContext != nullptr);
     m_GraphicsContext->SetBufferUAV(binding.RootIndex, buffer, bufferOffset);
+}
+
+namespace
+{
+    constexpr uint32_t kReflectionBlobMagic = 0x5258594Eu; // 'NYXR'
+    constexpr uint32_t kReflectionBlobVersion = 1u;
+
+    template <typename T>
+    void AppendPod(std::vector<uint8_t>& out, const T& value)
+    {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(&value);
+        out.insert(out.end(), ptr, ptr + sizeof(T));
+    }
+
+    void AppendString(std::vector<uint8_t>& out, const std::string& str)
+    {
+        const uint32_t len = static_cast<uint32_t>(str.size());
+        AppendPod(out, len);
+        if (len > 0)
+            out.insert(out.end(), str.begin(), str.end());
+    }
+
+    template <typename T>
+    bool ReadPod(const uint8_t*& cursor, const uint8_t* end, T& outValue)
+    {
+        if (static_cast<size_t>(end - cursor) < sizeof(T))
+            return false;
+        std::memcpy(&outValue, cursor, sizeof(T));
+        cursor += sizeof(T);
+        return true;
+    }
+
+    bool ReadString(const uint8_t*& cursor, const uint8_t* end, std::string& outStr)
+    {
+        uint32_t len = 0;
+        if (!ReadPod(cursor, end, len) || static_cast<size_t>(end - cursor) < len)
+            return false;
+        outStr.assign(reinterpret_cast<const char*>(cursor), len);
+        cursor += len;
+        return true;
+    }
+}
+
+bool SerializeReflection(const ProgramReflection& reflection, std::vector<uint8_t>& outBytes)
+{
+    outBytes.clear();
+    AppendPod(outBytes, kReflectionBlobMagic);
+    AppendPod(outBytes, kReflectionBlobVersion);
+    const uint8_t heapIdx = reflection.m_UsesDescriptorHeapIndexing ? 1u : 0u;
+    AppendPod(outBytes, heapIdx);
+
+    const uint32_t bindingCount = static_cast<uint32_t>(reflection.m_Bindings.size());
+    AppendPod(outBytes, bindingCount);
+    for (const ProgramBinding& b : reflection.m_Bindings)
+    {
+        AppendString(outBytes, b.Name);
+        AppendPod(outBytes, static_cast<uint8_t>(b.Kind));
+        AppendPod(outBytes, b.Register);
+        AppendPod(outBytes, b.Space);
+        AppendPod(outBytes, b.Count);
+        AppendPod(outBytes, b.RootIndex);
+        AppendPod(outBytes, b.TableOffset);
+        AppendPod(outBytes, b.SizeInBytes);
+        AppendPod(outBytes, b.Num32BitValues);
+    }
+
+    const uint32_t paramCount = static_cast<uint32_t>(reflection.m_Parameters.size());
+    AppendPod(outBytes, paramCount);
+    for (const ProgramParameter& p : reflection.m_Parameters)
+    {
+        AppendString(outBytes, p.Name);
+        AppendString(outBytes, p.Path);
+        AppendPod(outBytes, static_cast<uint8_t>(p.Kind));
+        AppendPod(outBytes, p.ParentIndex);
+        AppendPod(outBytes, p.ElementParameterIndex);
+        AppendPod(outBytes, p.BindingIndex);
+        AppendPod(outBytes, p.UniformBindingIndex);
+        AppendPod(outBytes, p.RelativeUniformOffset);
+        AppendPod(outBytes, p.UniformSize);
+        AppendPod(outBytes, p.UniformTypeStride);
+        AppendPod(outBytes, p.ArrayCount);
+        AppendPod(outBytes, p.UniformStride);
+        AppendPod(outBytes, p.ScalarType);
+        AppendPod(outBytes, p.RowCount);
+        AppendPod(outBytes, p.ColumnCount);
+        AppendPod(outBytes, static_cast<uint8_t>(p.MatrixLayout));
+        AppendPod(outBytes, p.MatrixVectorStride);
+        const uint32_t childCount = static_cast<uint32_t>(p.Children.size());
+        AppendPod(outBytes, childCount);
+        for (uint32_t c : p.Children)
+            AppendPod(outBytes, c);
+    }
+    return true;
+}
+
+bool DeserializeReflection(const uint8_t* data, size_t size, ProgramReflection& outReflection, std::string& outError)
+{
+    outReflection.Clear();
+    outReflection.m_Parameters.clear();
+    if (data == nullptr || size < 16)
+    {
+        outError = "Reflection blob is empty or truncated.";
+        return false;
+    }
+
+    const uint8_t* cursor = data;
+    const uint8_t* end = data + size;
+
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    uint8_t heapIdx = 0;
+    if (!ReadPod(cursor, end, magic) || !ReadPod(cursor, end, version) || !ReadPod(cursor, end, heapIdx))
+    {
+        outError = "Failed to read reflection header.";
+        return false;
+    }
+    if (magic != kReflectionBlobMagic || version != kReflectionBlobVersion)
+    {
+        outError = "Reflection blob magic/version mismatch.";
+        return false;
+    }
+    outReflection.m_UsesDescriptorHeapIndexing = (heapIdx != 0);
+
+    uint32_t bindingCount = 0;
+    if (!ReadPod(cursor, end, bindingCount))
+    {
+        outError = "Failed to read binding count.";
+        return false;
+    }
+    outReflection.m_Bindings.reserve(bindingCount);
+    for (uint32_t i = 0; i < bindingCount; ++i)
+    {
+        ProgramBinding b;
+        uint8_t kind = 0;
+        if (!ReadString(cursor, end, b.Name) ||
+            !ReadPod(cursor, end, kind) ||
+            !ReadPod(cursor, end, b.Register) ||
+            !ReadPod(cursor, end, b.Space) ||
+            !ReadPod(cursor, end, b.Count) ||
+            !ReadPod(cursor, end, b.RootIndex) ||
+            !ReadPod(cursor, end, b.TableOffset) ||
+            !ReadPod(cursor, end, b.SizeInBytes) ||
+            !ReadPod(cursor, end, b.Num32BitValues))
+        {
+            outError = "Truncated ProgramBinding record.";
+            return false;
+        }
+        b.Kind = static_cast<ProgramBindingKind>(kind);
+        outReflection.m_BindingIndicesByName[b.Name] = outReflection.m_Bindings.size();
+        outReflection.m_Bindings.push_back(std::move(b));
+    }
+
+    uint32_t paramCount = 0;
+    if (!ReadPod(cursor, end, paramCount))
+    {
+        outError = "Failed to read parameter count.";
+        return false;
+    }
+    outReflection.m_Parameters.reserve(paramCount);
+    for (uint32_t i = 0; i < paramCount; ++i)
+    {
+        ProgramParameter p;
+        uint8_t kind = 0;
+        uint8_t matLayout = 0;
+        uint32_t childCount = 0;
+        if (!ReadString(cursor, end, p.Name) ||
+            !ReadString(cursor, end, p.Path) ||
+            !ReadPod(cursor, end, kind) ||
+            !ReadPod(cursor, end, p.ParentIndex) ||
+            !ReadPod(cursor, end, p.ElementParameterIndex) ||
+            !ReadPod(cursor, end, p.BindingIndex) ||
+            !ReadPod(cursor, end, p.UniformBindingIndex) ||
+            !ReadPod(cursor, end, p.RelativeUniformOffset) ||
+            !ReadPod(cursor, end, p.UniformSize) ||
+            !ReadPod(cursor, end, p.UniformTypeStride) ||
+            !ReadPod(cursor, end, p.ArrayCount) ||
+            !ReadPod(cursor, end, p.UniformStride) ||
+            !ReadPod(cursor, end, p.ScalarType) ||
+            !ReadPod(cursor, end, p.RowCount) ||
+            !ReadPod(cursor, end, p.ColumnCount) ||
+            !ReadPod(cursor, end, matLayout) ||
+            !ReadPod(cursor, end, p.MatrixVectorStride) ||
+            !ReadPod(cursor, end, childCount))
+        {
+            outError = "Truncated ProgramParameter record.";
+            return false;
+        }
+        p.Kind = static_cast<ProgramParameterKind>(kind);
+        p.MatrixLayout = static_cast<ProgramMatrixLayout>(matLayout);
+        p.Children.resize(childCount);
+        for (uint32_t c = 0; c < childCount; ++c)
+        {
+            if (!ReadPod(cursor, end, p.Children[c]))
+            {
+                outError = "Truncated ProgramParameter child index.";
+                return false;
+            }
+        }
+        outReflection.m_Parameters.push_back(std::move(p));
+    }
+
+    // Rebuild ChildIndicesByName lookup maps.
+    for (size_t i = 0; i < outReflection.m_Parameters.size(); ++i)
+    {
+        ProgramParameter& parent = outReflection.m_Parameters[i];
+        for (uint32_t childIdx : parent.Children)
+        {
+            if (childIdx < outReflection.m_Parameters.size())
+            {
+                const std::string& childName = outReflection.m_Parameters[childIdx].Name;
+                if (!childName.empty())
+                    parent.ChildIndicesByName[childName] = childIdx;
+            }
+        }
+    }
+
+    return true;
 }

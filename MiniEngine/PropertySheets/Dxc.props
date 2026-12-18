@@ -4,7 +4,8 @@
     <NyxDxcRoot>$(MSBuildThisFileDirectory)..\ThirdParty\DXC\</NyxDxcRoot>
   </PropertyGroup>
   <Import Project="$(NyxDxcRoot)NyxDxcSdk.props" />
-  <Target Name="CopyDxcRuntimeDependencies" AfterTargets="Build">
+  <Target Name="CopyDxcRuntimeDependencies" AfterTargets="Build"
+          Condition="Exists('$(NyxDxcRoot)bin\$(Platform)\dxcompiler.dll')">
     <Error Condition="'$(NyxDxcTag)'=='' Or '$(NyxDxcSha256)'=='' Or ('$(NyxDxcChannel)'!='release' And '$(NyxDxcChannel)'!='preview')"
            Text="Missing or invalid DXC SDK identity in $(NyxDxcRoot)NyxDxcSdk.props." />
     <ItemGroup>

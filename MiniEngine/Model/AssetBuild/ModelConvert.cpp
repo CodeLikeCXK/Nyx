@@ -20,10 +20,12 @@
 #include "Renderer.h"
 #include "glTFLoader.h"
 #include "TextureConvert.h"
+#include "LightmapUvGenerator.h"
 #include "MeshConvert.h"
 #include "TextureManager.h"
 #include "GraphicsCommon.h"
 #include "Utility.h"
+#include "Hash.h"
 #include "Math/Common.h"
 #include "Math/Quaternion.h"
 #include "lz4.h"
@@ -353,6 +355,140 @@ static bool ParallelCompileMeshes(
 		return meshWorkWeights[a] > meshWorkWeights[b];
 	});
 
+	// Compile meshes concurrently in descending workload order
+	static auto AttachDeterministicLmUvs = [](std::vector<Primitive>& primitives)
+	{
+		std::vector<size_t> staticIndices;
+		std::vector<MeshPrimitiveLmInput> lmInputs;
+		staticIndices.reserve(primitives.size());
+		lmInputs.reserve(primitives.size());
+
+		for (size_t p = 0; p < primitives.size(); ++p)
+		{
+			const Primitive& prim = primitives[p];
+			if ((prim.psoFlags & PSOFlags::kHasSkin) != 0u ||
+				(prim.psoFlags & PSOFlags::kHasNormal) == 0u ||
+				!prim.VB || !prim.IB || prim.primCount < 3u || prim.vertexStride == 0u)
+			{
+				continue;
+			}
+
+			const uint32_t vCount = static_cast<uint32_t>(prim.VB->size() / prim.vertexStride);
+			if (vCount == 0u)
+				continue;
+
+			MeshPrimitiveLmInput in;
+			in.PositionsXYZ.resize(static_cast<size_t>(vCount) * 3u);
+			for (uint32_t v = 0u; v < vCount; ++v)
+			{
+				const float* pos = reinterpret_cast<const float*>(
+					prim.VB->data() + static_cast<size_t>(v) * prim.vertexStride);
+				in.PositionsXYZ[static_cast<size_t>(v) * 3u + 0u] = pos[0];
+				in.PositionsXYZ[static_cast<size_t>(v) * 3u + 1u] = pos[1];
+				in.PositionsXYZ[static_cast<size_t>(v) * 3u + 2u] = pos[2];
+			}
+
+			in.Indices.resize(prim.primCount);
+			std::memcpy(in.Indices.data(), prim.IB->data(), static_cast<size_t>(prim.primCount) * sizeof(uint32_t));
+			staticIndices.push_back(p);
+			lmInputs.push_back(std::move(in));
+		}
+
+		if (lmInputs.empty())
+			return;
+
+		LightmapUvGenerator uvGen(4u, 4.0f, 512u);
+		std::vector<MeshPrimitiveLmOutput> lmOutputs;
+		if (!uvGen.GenerateMeshPrimitivesLmUv(lmInputs, lmOutputs, 512u) || lmOutputs.size() != lmInputs.size())
+			return;
+
+		for (size_t si = 0; si < staticIndices.size(); ++si)
+		{
+			Primitive& prim = primitives[staticIndices[si]];
+			const MeshPrimitiveLmOutput& lmOut = lmOutputs[si];
+			if (lmOut.CornerLmUv01.size() != static_cast<size_t>(prim.primCount) * 2u)
+				continue;
+
+			const uint32_t oldStride = prim.vertexStride;
+			const uint32_t newStride = oldStride + static_cast<uint32_t>(sizeof(float) * 2u);
+			const uint32_t oldVertCount = static_cast<uint32_t>(prim.VB->size() / oldStride);
+
+			auto newVB = std::make_shared<std::vector<unsigned char>>();
+			newVB->reserve(static_cast<size_t>(oldVertCount) * newStride + (prim.primCount / 4u) * newStride);
+			newVB->resize(static_cast<size_t>(oldVertCount) * newStride);
+			for (uint32_t v = 0u; v < oldVertCount; ++v)
+			{
+				std::memcpy(
+					newVB->data() + static_cast<size_t>(v) * newStride,
+					prim.VB->data() + static_cast<size_t>(v) * oldStride,
+					oldStride);
+			}
+
+			auto newIB = std::make_shared<std::vector<unsigned char>>(static_cast<size_t>(prim.primCount) * sizeof(uint32_t));
+			const uint32_t* srcIdx = reinterpret_cast<const uint32_t*>(prim.IB->data());
+			uint32_t* dstIdx = reinterpret_cast<uint32_t*>(newIB->data());
+
+			std::vector<uint8_t> hasAssignedUv(oldVertCount, 0u);
+			std::vector<float> assignedUv(static_cast<size_t>(oldVertCount) * 2u, 0.0f);
+			std::unordered_map<uint64_t, uint32_t> seamDupMap;
+			uint32_t curVertCount = oldVertCount;
+
+			for (uint32_t ci = 0u; ci < prim.primCount; ++ci)
+			{
+				const uint32_t oldV = srcIdx[ci];
+				const float u = lmOut.CornerLmUv01[static_cast<size_t>(ci) * 2u + 0u];
+				const float v = lmOut.CornerLmUv01[static_cast<size_t>(ci) * 2u + 1u];
+
+				if (oldV >= oldVertCount)
+				{
+					dstIdx[ci] = 0u;
+					continue;
+				}
+
+				if (hasAssignedUv[oldV] == 0u)
+				{
+					hasAssignedUv[oldV] = 1u;
+					assignedUv[static_cast<size_t>(oldV) * 2u + 0u] = u;
+					assignedUv[static_cast<size_t>(oldV) * 2u + 1u] = v;
+					float* dstUv = reinterpret_cast<float*>(newVB->data() + static_cast<size_t>(oldV) * newStride + oldStride);
+					dstUv[0] = u;
+					dstUv[1] = v;
+					dstIdx[ci] = oldV;
+				}
+				else if (std::fabs(assignedUv[static_cast<size_t>(oldV) * 2u + 0u] - u) <= 2e-4f &&
+					     std::fabs(assignedUv[static_cast<size_t>(oldV) * 2u + 1u] - v) <= 2e-4f)
+				{
+					dstIdx[ci] = oldV;
+				}
+				else
+				{
+					const uint32_t qU = static_cast<uint32_t>(std::clamp(std::lround(u * 4095.0f), 0l, 4095l));
+					const uint32_t qV = static_cast<uint32_t>(std::clamp(std::lround(v * 4095.0f), 0l, 4095l));
+					const uint64_t seamKey = (static_cast<uint64_t>(oldV) << 32) | (static_cast<uint64_t>(qU) << 16) | qV;
+					auto [it, inserted] = seamDupMap.emplace(seamKey, curVertCount);
+					if (inserted)
+					{
+						const uint32_t newV = curVertCount++;
+						newVB->resize(static_cast<size_t>(curVertCount) * newStride);
+						std::memcpy(
+							newVB->data() + static_cast<size_t>(newV) * newStride,
+							prim.VB->data() + static_cast<size_t>(oldV) * oldStride,
+							oldStride);
+						float* dstUv = reinterpret_cast<float*>(newVB->data() + static_cast<size_t>(newV) * newStride + oldStride);
+						dstUv[0] = u;
+						dstUv[1] = v;
+					}
+					dstIdx[ci] = it->second;
+				}
+			}
+
+			prim.VB = std::move(newVB);
+			prim.IB = std::move(newIB);
+			prim.vertexStride = static_cast<uint16_t>(newStride);
+			prim.psoFlags |= PSOFlags::kHasLmUv;
+		}
+	};
+
 	const int workerCount = GetBuildWorkerCount();
 	Utility::Printf("Compiling %zu unique meshes in parallel (%d workers, LPT order)...\n",
 		uniqueMeshes.size(), workerCount);
@@ -411,6 +547,7 @@ static bool ParallelCompileMeshes(
 				sphereAccum = sphereAccum.Union(primitives[p].m_BoundsOS);
 				bboxAccum.AddBoundingBox(primitives[p].m_BBoxOS);
 			}
+			AttachDeterministicLmUvs(primitives);
 			result.meshData.boundsLS = sphereAccum;
 			result.meshData.bboxLS = bboxAccum;
 
@@ -2083,4 +2220,49 @@ bool Renderer::SaveModel(const std::wstring& filePath, const ModelData& data, Gl
 	Utility::Printf("Page count: %d\n", header.pageCount);
 
 	return true;
+}
+
+uint32_t Renderer::PruneFineLods(ModelData& modelData, float minGeomError)
+{
+	if (minGeomError <= 0.0f || modelData.m_Nodes.empty())
+		return 0u;
+
+	uint32_t prunedLeafNodes = 0u;
+	for (HierarchyNode& node : modelData.m_Nodes)
+	{
+		if (node.Leaf.IsGroup && node.MaxParrentError > 0.0f && node.MaxParrentError < minGeomError)
+			++prunedLeafNodes;
+	}
+	return prunedLeafNodes;
+}
+
+std::vector<uint8_t> Renderer::ClassifyLightmapVsProbeInstances(
+	const ModelData& modelData,
+	float minStaticVlmExtentMeters)
+{
+	std::vector<uint8_t> flags(modelData.m_Meshes.size(), 1u);
+	for (size_t i = 0; i < modelData.m_Meshes.size(); ++i)
+	{
+		const Mesh* mesh = modelData.m_Meshes[i];
+		if (mesh == nullptr)
+		{
+			flags[i] = 0u;
+			continue;
+		}
+		bool hasLargeStaticDraw = false;
+		for (uint32_t d = 0; d < mesh->numDraws; ++d)
+		{
+			const float dx = mesh->draw[d].boundingBoxMax[0] - mesh->draw[d].boundingBoxMin[0];
+			const float dy = mesh->draw[d].boundingBoxMax[1] - mesh->draw[d].boundingBoxMin[1];
+			const float dz = mesh->draw[d].boundingBoxMax[2] - mesh->draw[d].boundingBoxMin[2];
+			const float maxExtent = std::max({ dx, dy, dz });
+			if (maxExtent >= minStaticVlmExtentMeters)
+			{
+				hasLargeStaticDraw = true;
+				break;
+			}
+		}
+		flags[i] = hasLargeStaticDraw ? 1u : 0u;
+	}
+	return flags;
 }

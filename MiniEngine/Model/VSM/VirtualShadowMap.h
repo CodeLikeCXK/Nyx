@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VirtualShadowMapShared.h"
+#include "IShadowBackend.h"
 #include "Math/BoundingBox.h"
 
 class GraphicsContext;
@@ -125,3 +126,31 @@ namespace Renderer::VirtualShadowMap
     const VsmShadowView& GetView(uint32_t viewId);
     const PageStatistics& GetPageStatistics();
 } // namespace Renderer::VirtualShadowMap
+
+namespace Renderer
+{
+    class VsmShadowBackend final : public IShadowBackend
+    {
+    public:
+        void PrepareShadowViews(
+            GraphicsContext& ctx,
+            const RenderView& view,
+            const DirectionalSunParams& sun) override;
+
+        void RenderShadows(
+            GraphicsContext& ctx,
+            const FrameConstants& frame) override;
+
+        void BindSamplingResources(
+            ComputeContext& ctx,
+            ProgramBinder& binder) override;
+
+        const char* GetName() const override { return "VsmShadowBackend (SM 6.6)"; }
+
+        uint32_t GetPhysicalPoolPages() const { return m_PhysicalPoolPages; }
+
+    private:
+        uint32_t m_PhysicalPoolPages = VSM_PHYSICAL_PAGE_CAPACITY;
+        uint32_t m_ActiveClipmapId = VirtualShadowMap::kInvalidViewId;
+    };
+}

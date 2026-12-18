@@ -175,6 +175,18 @@ namespace Renderer
 
     bool BuildModel( ModelData& model, const glTF::GltfAsset& asset, GlobalStreamingContext& streamCtx, int sceneIdx = -1 );
     bool SaveModel( const std::wstring& filePath, const ModelData& model, GlobalStreamingContext& streamCtx);
+
+    struct ToasterCookOptions
+    {
+        float MinGeomError = 0.0f;
+        float MinStaticVlmExtentMeters = 1.0f;
+        bool EnableFineLodPruning = false;
+    };
+
+    uint32_t PruneFineLods(ModelData& modelData, float minGeomError);
+    std::vector<uint8_t> ClassifyLightmapVsProbeInstances(
+        const ModelData& modelData,
+        float minStaticVlmExtentMeters = 1.0f);
     
     std::shared_ptr<Model> LoadModel( const std::wstring& filePath, bool forceRebuild = false );
     void ResetMaterialBindingDescriptorCaches();

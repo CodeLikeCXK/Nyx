@@ -30,8 +30,20 @@
 #include "CommandBucketer.h"
 #include "GeometryStreaming.h"
 #include "VirtualShadowMap.h"
+#include "CsmShadowBackend.h"
+#include "IShadowBackend.h"
 #include "TextureStreaming.h"
+#include "VirtualLightmapSystem.h"
 #include "ModelInstanceManager.h"
+#include "DeviceCaps.h"
+#include "LightingPolicy.h"
+#include "DynamicLocalLightArray.h"
+#include "IDagCuller.h"
+#include "BfsIndirectDagCuller.h"
+#include "IVisBufferRasterizer.h"
+#include "VertexPullingVisRasterizer.h"
+#include "GpuMemory.h"
+#include "Reconstruction.h"
 
 #include <filesystem>
 
@@ -161,7 +173,8 @@ namespace Renderer
     
     const char* ViewModeLabels[] = {
         "Lit", "MeshletLOD", "MeshletID", "MeshletTriangle", "MeshID", "InstanceID", "MaterialID", "VSMPageState",
-        "VSMClipmapLevel", "VSMDynamicInvalidation"
+        "VSMClipmapLevel", "VSMDynamicInvalidation", "CSMShadow", "VLM_Irradiance", "VLM_StaticSunVis", "SH9_Probes",
+        "VLM_PageTable"
     };
     EnumVar ViewMode("Visualize/View Mode", 0, _countof(ViewModeLabels), ViewModeLabels);
 
@@ -237,6 +250,119 @@ namespace Renderer
         MeshShaderPSO (L"Renderer: Depth Only Mesh Pass 1 PSO")
     };
     std::shared_ptr<Program> m_DepthOnlyMeshProgram[2];
+
+    std::unique_ptr<IDagCuller> s_DagCuller;
+    std::unique_ptr<IVisBufferRasterizer> s_VisRasterizer;
+    std::unique_ptr<IShadowBackend> s_ShadowBackend;
+    DynamicLocalLightArray s_HybridDynamicLights;
+    const VirtualLightmapSystem* s_ActiveVlmSystem = nullptr;
+    const ProbeVolumeSystem* s_ActiveProbeSystem = nullptr;
+    const LightingPolicy* s_ActiveLightingPolicy = nullptr;
+}
+
+void Renderer::ConfigureBackends(const Graphics::DeviceCaps& caps, const LightingPolicy& policy)
+{
+    GpuMemory::ApplyUmaBudgetCaps(caps);
+    GeometryStreaming::ConfigureChunkBudget(caps);
+    TextureStreaming::SetVtSystemBackend(caps);
+    (void)Reconstruction::SelectUpscalerByCaps(caps);
+
+    s_ActiveLightingPolicy = &policy;
+
+    if (caps.Tier == Graphics::FeatureTier::Compatibility)
+    {
+        if (!dynamic_cast<BfsIndirectDagCuller*>(s_DagCuller.get()))
+        {
+            auto bfsCuller = std::make_unique<BfsIndirectDagCuller>();
+            bfsCuller->Initialize(caps);
+            s_DagCuller = std::move(bfsCuller);
+        }
+
+        auto* activeCuller = static_cast<BfsIndirectDagCuller*>(s_DagCuller.get());
+        if (!dynamic_cast<VertexPullingVisRasterizer*>(s_VisRasterizer.get()))
+        {
+            auto vsRasterizer = std::make_unique<VertexPullingVisRasterizer>();
+            vsRasterizer->Initialize(activeCuller->GetBudget().MaxVisibleMeshlets);
+            vsRasterizer->SetDrawIndirectArgsBuffer(&activeCuller->GetDrawInstancedArgsBuffer());
+            s_VisRasterizer = std::move(vsRasterizer);
+        }
+
+        auto* activeCsm = dynamic_cast<CsmShadowBackend*>(s_ShadowBackend.get());
+        if (activeCsm == nullptr)
+        {
+            auto csmShadow = std::make_unique<CsmShadowBackend>();
+            const bool dynamicCastersOnly = (policy.Mode != LightingMode::DynamicFallback);
+            csmShadow->Initialize(CsmShadowBackend::kMaxCascades, dynamicCastersOnly);
+            csmShadow->SetMaxVisibleMeshlets(activeCuller->GetBudget().MaxVisibleMeshlets);
+            csmShadow->SetSkipRenderForPureBaked(policy.GetEffectiveMode() == LightingMode::Baked);
+            s_ShadowBackend = std::move(csmShadow);
+        }
+        else
+        {
+            activeCsm->SetDynamicCastersOnly(policy.Mode != LightingMode::DynamicFallback);
+            activeCsm->SetMaxVisibleMeshlets(activeCuller->GetBudget().MaxVisibleMeshlets);
+            activeCsm->SetSkipRenderForPureBaked(policy.GetEffectiveMode() == LightingMode::Baked);
+        }
+    }
+    else
+    {
+        s_DagCuller.reset();
+        s_VisRasterizer.reset();
+        s_ShadowBackend = std::make_unique<VsmShadowBackend>();
+    }
+}
+
+void Renderer::RenderDeferredLighting(
+    GraphicsContext& gfxContext,
+    const RenderView& view,
+    const FrameConstants& frame)
+{
+    Lighting::RenderDeferredLighting(gfxContext, view, frame);
+}
+
+DynamicLocalLightArray& Renderer::GetHybridDynamicLights()
+{
+    return s_HybridDynamicLights;
+}
+
+IShadowBackend* Renderer::GetShadowBackend()
+{
+    return s_ShadowBackend.get();
+}
+
+BfsIndirectDagCuller* Renderer::GetBfsDagCuller()
+{
+    return dynamic_cast<BfsIndirectDagCuller*>(s_DagCuller.get());
+}
+
+void Renderer::SetActiveBakedGiSystems(
+    const VirtualLightmapSystem* vlm,
+    const ProbeVolumeSystem* probes,
+    const LightingPolicy* policy)
+{
+    s_ActiveVlmSystem = vlm;
+    s_ActiveProbeSystem = probes;
+    s_ActiveLightingPolicy = policy;
+    if (auto* csm = dynamic_cast<CsmShadowBackend*>(s_ShadowBackend.get()); csm != nullptr && policy != nullptr)
+    {
+        csm->SetDynamicCastersOnly(policy->GetEffectiveMode() != LightingMode::DynamicFallback);
+        csm->SetSkipRenderForPureBaked(policy->GetEffectiveMode() == LightingMode::Baked);
+    }
+}
+
+const VirtualLightmapSystem* Renderer::GetActiveVirtualLightmapSystem()
+{
+    return s_ActiveVlmSystem;
+}
+
+const ProbeVolumeSystem* Renderer::GetActiveProbeVolumeSystem()
+{
+    return s_ActiveProbeSystem;
+}
+
+const LightingPolicy* Renderer::GetActiveLightingPolicy()
+{
+    return s_ActiveLightingPolicy;
 }
 
 std::string Renderer::GetModelShaderPath(const char* shaderFileName)
@@ -306,49 +432,55 @@ void Renderer::Initialize(void)
 
     DXGI_FORMAT ColorFormat = g_SceneColorBuffer.GetFormat();
     DXGI_FORMAT DepthFormat = g_SceneDepthBuffer.GetFormat();
+    const bool useSm62 = ProgramUtils::ShouldUseSm62Shaders() || !Graphics::GetDeviceCaps().MeshShaderSupported;
 
-    // Mesh shader PSO
-    for (uint32_t passIndex = 0; passIndex < 2; ++passIndex)
+    if (!useSm62)
     {
-        ProgramDesc vBufferMeshDesc = ProgramUtils::MakeGraphicsDesc(
-            GetModelShaderPath("VirtualGeometry/VBufferMesh.slang"),
-            "",
-            "pixelMain",
-            "meshMain",
-            ProgramUtils::BindlessMode::ResourceAndSamplerHeap);
-        vBufferMeshDesc.AddDefine("VBUFFER_MESH_PASS_INDEX", std::to_string(passIndex));
+        // Mesh shader PSO
+        for (uint32_t passIndex = 0; passIndex < 2; ++passIndex)
+        {
+            ProgramDesc vBufferMeshDesc = ProgramUtils::MakeGraphicsDesc(
+                GetModelShaderPath("VirtualGeometry/VBufferMesh.slang"),
+                "",
+                "pixelMain",
+                "meshMain",
+                ProgramUtils::BindlessMode::ResourceAndSamplerHeap);
+            vBufferMeshDesc.AddDefine("VBUFFER_MESH_PASS_INDEX", std::to_string(passIndex));
 
-        m_VBufferMeshProgram[passIndex] = ProgramUtils::GetProgram(
-            vBufferMeshDesc,
-            passIndex == 0 ? "Renderer: VBuffer Mesh Pass 0" : "Renderer: VBuffer Mesh Pass 1");
-        if (!m_VBufferMeshProgram[passIndex])
+            m_VBufferMeshProgram[passIndex] = ProgramUtils::GetProgram(
+                vBufferMeshDesc,
+                passIndex == 0 ? "Renderer: VBuffer Mesh Pass 0" : "Renderer: VBuffer Mesh Pass 1");
+            if (!m_VBufferMeshProgram[passIndex])
+                return;
+
+            m_VBufferMeshPSO[passIndex].SetRasterizerState(RasterizerTwoSided);
+            m_VBufferMeshPSO[passIndex].SetDepthStencilState(DepthStateDisabled);
+            m_VBufferMeshPSO[passIndex].SetBlendState(BlendDisable);
+            m_VBufferMeshPSO[passIndex].SetRenderTargetFormats(0, {}, g_SceneDepthBuffer.GetFormat());
+            ProgramUtils::SetProgram(m_VBufferMeshPSO[passIndex], *m_VBufferMeshProgram[passIndex]);
+            m_VBufferMeshPSO[passIndex].Finalize();
+        }
+
+        ProgramDesc meshBufferGenDesc = ProgramUtils::MakeComputeDesc(
+            GetModelShaderPath("VirtualGeometry/MeshBufferGen.slang"),
+            "computeMain",
+            ProgramUtils::BindlessMode::ResourceHeap);
+        m_MeshBufferGenProgram = ProgramUtils::GetProgram(
+            meshBufferGenDesc,
+            "Renderer: MeshBufferGen");
+        if (!m_MeshBufferGenProgram)
             return;
 
-	    m_VBufferMeshPSO[passIndex].SetRasterizerState(RasterizerTwoSided);
-        m_VBufferMeshPSO[passIndex].SetDepthStencilState(DepthStateDisabled);
-	    m_VBufferMeshPSO[passIndex].SetBlendState(BlendDisable);
-        m_VBufferMeshPSO[passIndex].SetRenderTargetFormats(0, {}, g_SceneDepthBuffer.GetFormat());
-        ProgramUtils::SetProgram(m_VBufferMeshPSO[passIndex], *m_VBufferMeshProgram[passIndex]);
-	    m_VBufferMeshPSO[passIndex].Finalize();
+        ProgramUtils::SetProgram(m_MeshBufferGenPSO, *m_MeshBufferGenProgram);
+        m_MeshBufferGenPSO.Finalize();
     }
-
-    ProgramDesc meshBufferGenDesc = ProgramUtils::MakeComputeDesc(
-        GetModelShaderPath("VirtualGeometry/MeshBufferGen.slang"),
-        "computeMain",
-        ProgramUtils::BindlessMode::ResourceHeap);
-    m_MeshBufferGenProgram = ProgramUtils::GetProgram(
-        meshBufferGenDesc,
-        "Renderer: MeshBufferGen");
-    if (!m_MeshBufferGenProgram)
-        return;
-
-    ProgramUtils::SetProgram(m_MeshBufferGenPSO, *m_MeshBufferGenProgram);
-    m_MeshBufferGenPSO.Finalize();
 
     ProgramDesc resolveVBufferToGBufferDesc = ProgramUtils::MakeComputeDesc(
         GetModelShaderPath("VirtualGeometry/ResolveVBufferToGBuffer.slang"),
         "computeMain",
         ProgramUtils::BindlessMode::ResourceAndSamplerHeap);
+    if (useSm62)
+        resolveVBufferToGBufferDesc.AddDefine("VISBUFFER_32BIT", "1");
     m_ResolveVBufferToGBufferProgram = ProgramUtils::GetProgram(
         resolveVBufferToGBufferDesc,
         "Renderer: ResolveVBufferToGBuffer");
@@ -402,12 +534,15 @@ void Renderer::Initialize(void)
     s_SamplerHeap.Create(L"Scene Sampler Descriptors", D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 255);
 
     Lighting::InitializeResources();
-    if (!VirtualShadowMap::Initialize())
-        return;
+    if (!useSm62)
+    {
+        if (!VirtualShadowMap::Initialize())
+            return;
 
-	GPUDrivenDrawIndirectCommandSignature.Reset(1);
-	GPUDrivenDrawIndirectCommandSignature[0].DispatchMesh();
-	GPUDrivenDrawIndirectCommandSignature.Finalize(nullptr, sizeof(DispatchMeshCommand));
+        GPUDrivenDrawIndirectCommandSignature.Reset(1);
+        GPUDrivenDrawIndirectCommandSignature[0].DispatchMesh();
+        GPUDrivenDrawIndirectCommandSignature.Finalize(nullptr, sizeof(DispatchMeshCommand));
+    }
 
     for (uint32_t passIndex = 0; passIndex < 2; ++passIndex)
     {
@@ -428,27 +563,30 @@ void Renderer::Initialize(void)
         m_InstanceCullPSO[passIndex].Finalize();
     }
 
-    for (uint32_t passIndex = 0; passIndex < 2; ++passIndex)
+    if (!useSm62)
     {
-        ProgramDesc dagCullDesc = ProgramUtils::MakeComputeDesc(
-            GetModelShaderPath("VirtualGeometry/DAGCull.slang"),
-            "computeMain",
-            ProgramUtils::BindlessMode::ResourceHeap);
-        dagCullDesc.AddDefine("DAG_CULL_PASS_INDEX", std::to_string(passIndex));
-        dagCullDesc.AddStaticSampler("g_HZBSampler", PointSamplerDesc);
-        dagCullDesc.AddRootBufferUAV("g_TaskQueueStateUAV");
-        dagCullDesc.AddRootBufferUAV("g_TaskQueueUAV");
-        dagCullDesc.AddRootBufferUAV("g_MeshletBatchUAV");
-        dagCullDesc.AddRootBufferUAV("g_CandidateMeshletUAV");
+        for (uint32_t passIndex = 0; passIndex < 2; ++passIndex)
+        {
+            ProgramDesc dagCullDesc = ProgramUtils::MakeComputeDesc(
+                GetModelShaderPath("VirtualGeometry/DAGCull.slang"),
+                "computeMain",
+                ProgramUtils::BindlessMode::ResourceHeap);
+            dagCullDesc.AddDefine("DAG_CULL_PASS_INDEX", std::to_string(passIndex));
+            dagCullDesc.AddStaticSampler("g_HZBSampler", PointSamplerDesc);
+            dagCullDesc.AddRootBufferUAV("g_TaskQueueStateUAV");
+            dagCullDesc.AddRootBufferUAV("g_TaskQueueUAV");
+            dagCullDesc.AddRootBufferUAV("g_MeshletBatchUAV");
+            dagCullDesc.AddRootBufferUAV("g_CandidateMeshletUAV");
 
-        m_DAGCullProgram[passIndex] = ProgramUtils::GetProgram(
-            dagCullDesc,
-            passIndex == 0 ? "Renderer: DAGCull Pass 0" : "Renderer: DAGCull Pass 1");
-        if (!m_DAGCullProgram[passIndex])
-            return;
+            m_DAGCullProgram[passIndex] = ProgramUtils::GetProgram(
+                dagCullDesc,
+                passIndex == 0 ? "Renderer: DAGCull Pass 0" : "Renderer: DAGCull Pass 1");
+            if (!m_DAGCullProgram[passIndex])
+                return;
 
-        ProgramUtils::SetProgram(m_DAGCullPSO[passIndex], *m_DAGCullProgram[passIndex]);
-        m_DAGCullPSO[passIndex].Finalize();
+            ProgramUtils::SetProgram(m_DAGCullPSO[passIndex], *m_DAGCullProgram[passIndex]);
+            m_DAGCullPSO[passIndex].Finalize();
+        }
     }
 
     {
@@ -467,71 +605,76 @@ void Renderer::Initialize(void)
         m_InstanceCullNoHZBPSO.Finalize();
     }
 
+    if (!useSm62)
     {
-        ProgramDesc dagCullNoHZBDesc = ProgramUtils::MakeComputeDesc(
-            GetModelShaderPath("VirtualGeometry/DAGCull.slang"),
-            "computeMain",
-            ProgramUtils::BindlessMode::ResourceHeap);
-        dagCullNoHZBDesc.AddDefine("DISABLE_HZB_CULL");
-        dagCullNoHZBDesc.AddRootBufferUAV("g_TaskQueueStateUAV");
-        dagCullNoHZBDesc.AddRootBufferUAV("g_TaskQueueUAV");
-        dagCullNoHZBDesc.AddRootBufferUAV("g_MeshletBatchUAV");
-        dagCullNoHZBDesc.AddRootBufferUAV("g_CandidateMeshletUAV");
+        {
+            ProgramDesc dagCullNoHZBDesc = ProgramUtils::MakeComputeDesc(
+                GetModelShaderPath("VirtualGeometry/DAGCull.slang"),
+                "computeMain",
+                ProgramUtils::BindlessMode::ResourceHeap);
+            dagCullNoHZBDesc.AddDefine("DISABLE_HZB_CULL");
+            dagCullNoHZBDesc.AddRootBufferUAV("g_TaskQueueStateUAV");
+            dagCullNoHZBDesc.AddRootBufferUAV("g_TaskQueueUAV");
+            dagCullNoHZBDesc.AddRootBufferUAV("g_MeshletBatchUAV");
+            dagCullNoHZBDesc.AddRootBufferUAV("g_CandidateMeshletUAV");
 
-        m_DAGCullNoHZBProgram = ProgramUtils::GetProgram(
-            dagCullNoHZBDesc,
-            "Renderer: DAGCull No HZB");
-        if (!m_DAGCullNoHZBProgram)
-            return;
+            m_DAGCullNoHZBProgram = ProgramUtils::GetProgram(
+                dagCullNoHZBDesc,
+                "Renderer: DAGCull No HZB");
+            if (!m_DAGCullNoHZBProgram)
+                return;
 
-        ProgramUtils::SetProgram(m_DAGCullNoHZBPSO, *m_DAGCullNoHZBProgram);
-        m_DAGCullNoHZBPSO.Finalize();
-    }
+            ProgramUtils::SetProgram(m_DAGCullNoHZBPSO, *m_DAGCullNoHZBProgram);
+            m_DAGCullNoHZBPSO.Finalize();
+        }
 
-    for (uint32_t passIndex = 0; passIndex < 2; ++passIndex)
-    {
-        ProgramDesc vDepthOnlyMeshDesc = ProgramUtils::MakeGraphicsDesc(
-            GetModelShaderPath("VirtualGeometry/VBufferMesh.slang"),
-            "",
+        for (uint32_t passIndex = 0; passIndex < 2; ++passIndex)
+        {
+            ProgramDesc vDepthOnlyMeshDesc = ProgramUtils::MakeGraphicsDesc(
+                GetModelShaderPath("VirtualGeometry/VBufferMesh.slang"),
+                "",
+                "pixelMain",
+                "meshMain",
+                ProgramUtils::BindlessMode::ResourceAndSamplerHeap);
+            vDepthOnlyMeshDesc.AddDefine("VBUFFER_MESH_PASS_INDEX", std::to_string(passIndex));
+            vDepthOnlyMeshDesc.AddDefine("DEPTH_ONLY");
+
+            m_DepthOnlyMeshProgram[passIndex] = ProgramUtils::GetProgram(
+                vDepthOnlyMeshDesc,
+                "Renderer: DepthOnly Mesh");
+            if (!m_DepthOnlyMeshProgram[passIndex])
+                return;
+
+            m_DepthOnlyMeshPSO[passIndex].SetRasterizerState(RasterizerShadowTwoSided);
+            m_DepthOnlyMeshPSO[passIndex].SetDepthStencilState(DepthStateReadWrite);
+            m_DepthOnlyMeshPSO[passIndex].SetBlendState(BlendDisable);
+            m_DepthOnlyMeshPSO[passIndex].SetRenderTargetFormats(0, {}, DXGI_FORMAT_D32_FLOAT);
+            ProgramUtils::SetProgram(m_DepthOnlyMeshPSO[passIndex], *m_DepthOnlyMeshProgram[passIndex]);
+            m_DepthOnlyMeshPSO[passIndex].Finalize();
+        }
+
+        m_ExportDepthPSO = m_DefaultPSO;
+        m_ExportDepthPSO.SetRasterizerState(RasterizerTwoSided);
+        m_ExportDepthPSO.SetDepthStencilState(DepthStateReadWrite);
+        m_ExportDepthPSO.SetInputLayout(0, nullptr);
+
+        ProgramDesc exportDepthDesc = ProgramUtils::MakeGraphicsDesc(
+            GetModelShaderPath("VirtualGeometry/ExportDepth.slang"),
+            "vertexMain",
             "pixelMain",
-            "meshMain",
-            ProgramUtils::BindlessMode::ResourceAndSamplerHeap);
-        vDepthOnlyMeshDesc.AddDefine("VBUFFER_MESH_PASS_INDEX", std::to_string(passIndex));
-        vDepthOnlyMeshDesc.AddDefine("DEPTH_ONLY");
-
-        m_DepthOnlyMeshProgram[passIndex] = ProgramUtils::GetProgram(
-            vDepthOnlyMeshDesc,
-            "Renderer: DepthOnly Mesh");
-        if (!m_DepthOnlyMeshProgram[passIndex])
+            ProgramUtils::BindlessMode::ResourceHeap);
+        m_ExportDepthProgram = ProgramUtils::GetProgram(exportDepthDesc, "Renderer: ExportDepth");
+        if (!m_ExportDepthProgram)
             return;
 
-        m_DepthOnlyMeshPSO[passIndex].SetRasterizerState(RasterizerShadowTwoSided);
-        m_DepthOnlyMeshPSO[passIndex].SetDepthStencilState(DepthStateReadWrite);
-        m_DepthOnlyMeshPSO[passIndex].SetBlendState(BlendDisable);
-        m_DepthOnlyMeshPSO[passIndex].SetRenderTargetFormats(0, {}, DXGI_FORMAT_D32_FLOAT);
-        ProgramUtils::SetProgram(m_DepthOnlyMeshPSO[passIndex], *m_DepthOnlyMeshProgram[passIndex]);
-        m_DepthOnlyMeshPSO[passIndex].Finalize();
+        ProgramUtils::SetProgram(m_ExportDepthPSO, *m_ExportDepthProgram);
+        m_ExportDepthPSO.Finalize();
     }
-
-	m_ExportDepthPSO = m_DefaultPSO;
-	m_ExportDepthPSO.SetRasterizerState(RasterizerTwoSided);
-	m_ExportDepthPSO.SetDepthStencilState(DepthStateReadWrite);
-	m_ExportDepthPSO.SetInputLayout(0, nullptr);
-
-    ProgramDesc exportDepthDesc = ProgramUtils::MakeGraphicsDesc(
-        GetModelShaderPath("VirtualGeometry/ExportDepth.slang"),
-        "vertexMain",
-        "pixelMain",
-        ProgramUtils::BindlessMode::ResourceHeap);
-    m_ExportDepthProgram = ProgramUtils::GetProgram(exportDepthDesc, "Renderer: ExportDepth");
-    if (!m_ExportDepthProgram)
-        return;
-
-    ProgramUtils::SetProgram(m_ExportDepthPSO, *m_ExportDepthProgram);
-	m_ExportDepthPSO.Finalize();
 
 
     ProgramDesc objectVelocityDesc = ProgramUtils::MakeComputeDesc(GetModelShaderPath("VirtualGeometry/ObjectVelocity.slang"), "computeMain");
+    if (useSm62)
+        objectVelocityDesc.AddDefine("VISBUFFER_32BIT", "1");
     objectVelocityDesc.AddRootBufferSRV("g_ObjectMotion");
     objectVelocityDesc.AddRootBufferSRV("g_Instances");
     objectVelocityDesc.AddRootBufferSRV("g_VisibleMeshlets");
@@ -547,6 +690,13 @@ void Renderer::Initialize(void)
     SetBindlessResourceDescriptor(SRV_IBL_DIFFUSE_LD, GetDefaultTexture(kBlackCubeMap));
     SetBindlessResourceDescriptor(SRV_IBL_SPECULAR_LD, GetDefaultTexture(kBlackCubeMap));
     SetBindlessResourceDescriptor(SRV_IBL_LUT, GetDefaultTexture(kBlackTransparent2D));
+    SetBindlessResourceDescriptor(SRV_CSM_ATLAS, GetDefaultTexture(kBlackOpaque2D));
+    SetBindlessResourceDescriptor(SRV_VLM_LAYER0, GetDefaultTexture(kBlackOpaque2D));
+    SetBindlessResourceDescriptor(SRV_VLM_LAYER1, GetDefaultTexture(kWhiteOpaque2D));
+    SetBindlessResourceDescriptor(SRV_VLM_PHYS_POOL0, GetDefaultTexture(kBlackOpaque2D));
+    SetBindlessResourceDescriptor(SRV_VLM_PHYS_POOL1, GetDefaultTexture(kWhiteOpaque2D));
+    SetBindlessResourceDescriptor(SRV_VLM_PAGE_TABLE, GetDefaultTexture(kBlackOpaque2D));
+    SetBindlessResourceDescriptor(SRV_VLM_INSTANCE_LUT, GetDefaultTexture(kBlackOpaque2D));
 
     s_Initialized = true;
 }
@@ -559,13 +709,24 @@ void Renderer::UpdateGlobalDescriptors(bool forceUpdate)
         const GpuResource* Resource;
         D3D12_CPU_DESCRIPTOR_HANDLE Handle;
     };
+    auto* vsRasterizer = dynamic_cast<VertexPullingVisRasterizer*>(s_VisRasterizer.get());
+    const bool useVisBufferR32 =
+        (vsRasterizer != nullptr && vsRasterizer->GetVisBufferR32().GetResource() != nullptr);
+    const GpuResource* visRes = useVisBufferR32
+        ? static_cast<const GpuResource*>(&vsRasterizer->GetVisBufferR32())
+        : static_cast<const GpuResource*>(&g_VisibilityBuffer);
+    const D3D12_CPU_DESCRIPTOR_HANDLE visHandle = useVisBufferR32
+        ? vsRasterizer->GetVisBufferR32().GetSRV()
+        : g_VisibilityBuffer.GetSRV();
+
     const Binding bindings[] = {
         { SRV_SCENE_COLOR, &g_SceneColorBuffer, g_SceneColorBuffer.GetSRV() },
         { SRV_SCENE_DEPTH, &g_SceneDepthBuffer, g_SceneDepthBuffer.GetDepthSRV() },
         { SRV_GBUFFER_A, &g_GBufferA, g_GBufferA.GetSRV() },
         { SRV_GBUFFER_B, &g_GBufferB, g_GBufferB.GetSRV() },
         { SRV_GBUFFER_C, &g_GBufferC, g_GBufferC.GetSRV() },
-        { SRV_VBUFFER, &g_VisibilityBuffer, g_VisibilityBuffer.GetSRV() },
+        { SRV_GBUFFER_LM, &g_GBufferLM, g_GBufferLM.GetSRV() },
+        { SRV_VBUFFER, visRes, visHandle },
         { SRV_SSAO, &g_SSAOFullScreen, g_SSAOFullScreen.GetSRV() },
         { SRV_SCENE_HZB0, &g_FurthestHZB[0], g_FurthestHZB[0].GetSRV() },
         { SRV_SCENE_HZB1, &g_FurthestHZB[1], g_FurthestHZB[1].GetSRV() },
@@ -574,7 +735,9 @@ void Renderer::UpdateGlobalDescriptors(bool forceUpdate)
         { UAV_GBUFFER_A, &g_GBufferA, g_GBufferA.GetUAV() },
         { UAV_GBUFFER_B, &g_GBufferB, g_GBufferB.GetUAV() },
         { UAV_GBUFFER_C, &g_GBufferC, g_GBufferC.GetUAV() },
+        { UAV_GBUFFER_LM, &g_GBufferLM, g_GBufferLM.GetUAV() },
     };
+    static const GpuResource* boundResources[_countof(bindings)] = {};
     static uint32_t versions[_countof(bindings)] = {};
 
     // Each binding follows its own resource; buffers may also be recreated independently.
@@ -583,10 +746,11 @@ void Renderer::UpdateGlobalDescriptors(bool forceUpdate)
     {
         const Binding& binding = bindings[i];
         const uint32_t version = binding.Resource->GetVersionID();
-        if (!forceUpdate && versions[i] == version)
+        if (!forceUpdate && boundResources[i] == binding.Resource && versions[i] == version)
             continue;
 
         SetBindlessResourceDescriptor(binding.Index, binding.Handle);
+        boundResources[i] = binding.Resource;
         versions[i] = version;
     }
 }
@@ -616,6 +780,13 @@ void Renderer::SetIBLBias(float LODBias)
 
 void Renderer::Shutdown(void)
 {
+    s_ActiveVlmSystem = nullptr;
+    s_ActiveProbeSystem = nullptr;
+    s_ActiveLightingPolicy = nullptr;
+    s_DagCuller.reset();
+    s_VisRasterizer.reset();
+    s_ShadowBackend.reset();
+    s_HybridDynamicLights.ResetFrame();
     VirtualShadowMap::Shutdown();
     TextureStreaming::Shutdown();
     s_RadianceCubeMap = nullptr;
@@ -865,12 +1036,24 @@ void Renderer::ResolveVBufferToGBuffer(
 
 	ComputeContext& context = gfxContext.GetComputeContext();
 
-	context.TransitionResource(g_VisibilityBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    auto* vsRasterizer = dynamic_cast<VertexPullingVisRasterizer*>(s_VisRasterizer.get());
+    const bool useVisBufferR32 = (vsRasterizer != nullptr && vsRasterizer->GetVisBufferR32().GetResource() != nullptr);
+    if (useVisBufferR32)
+    {
+        context.TransitionResource(vsRasterizer->GetVisBufferR32(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        context.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        UpdateGlobalDescriptors(false);
+    }
+    else
+    {
+        context.TransitionResource(g_VisibilityBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
     context.TransitionResource(DrawCommandManager::GetVisibleMeshletBufferGPU(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 	context.TransitionResource(g_SceneColorBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	context.TransitionResource(g_GBufferA, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	context.TransitionResource(g_GBufferB, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	context.TransitionResource(g_GBufferC, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	context.TransitionResource(g_GBufferLM, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
 	context.SetDescriptorHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, s_TextureHeap.GetHeapPointer());
 	context.SetDescriptorHeap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, Renderer::s_SamplerHeap.GetHeapPointer());
@@ -888,6 +1071,9 @@ void Renderer::ResolveVBufferToGBuffer(
     constants["ViewportHeight"].Set(viewConstants.ViewportHeight);
     constants["ViewMode"].Set((uint32_t)ViewMode);
     constants["MaterialGradientScale"].Set(viewConstants.MaterialGradientScale);
+    const VirtualLightmapSystem* vlm = GetActiveVirtualLightmapSystem();
+    const uint32_t vlmInstanceCount = (vlm != nullptr && vlm->HasGpuResources()) ? vlm->GetInstanceCount() : 0u;
+    constants["VlmInstanceCount"].Set(vlmInstanceCount);
     SetCommonResources(binder, frame);
     binder.Apply();
 
@@ -917,6 +1103,51 @@ void Renderer::RenderVisibility(
     }
 
     gfxContext.TransitionResource(GeometryStreaming::m_GroupDataLocationGPU, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+
+    if (s_DagCuller != nullptr && s_VisRasterizer != nullptr)
+    {
+        const HZBResources hzbResources = GetSceneHZBResources();
+        if (!FreezeCull || !view.HasHistory())
+        {
+            GeometryStreaming::NotifyCullFrame();
+
+            gfxContext.GetComputeContext().ClearBufferUAV(DrawCommandManager::GetTaskQueueStateGPU(),
+                                                       DrawCommandManager::GetTaskQueueStateGPU().GetBufferSize(), 0);
+            gfxContext.TransitionResource(DrawCommandManager::GetTaskQueueGPU(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            gfxContext.ClearUAV(DrawCommandManager::GetTaskQueueGPU(), 0xFFFFFFFF);
+            gfxContext.TransitionResource(DrawCommandManager::GetMeshletBatchGPU(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            gfxContext.ClearUAV(DrawCommandManager::GetMeshletBatchGPU(), 0);
+            gfxContext.TransitionResource(GeometryStreaming::m_GeometryStreamingRequestMaskGPU, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+            for (uint32_t passIndex = 0; passIndex < 2; ++passIndex)
+            {
+                Renderer::InstanceCull(
+                    gfxContext,
+                    view,
+                    frame,
+                    m_InstanceCullProgram[passIndex].get(),
+                    m_InstanceCullPSO[passIndex],
+                    &hzbResources);
+                s_DagCuller->CullScene(gfxContext, view, frame, &hzbResources, passIndex);
+                s_VisRasterizer->RasterizeVisibility(gfxContext, view, frame, passIndex);
+                gfxContext.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Renderer::GetCurrentHZB().GenerateHZB(gfxContext, g_SceneDepthBuffer);
+            }
+        }
+        else
+        {
+            auto* bfsCuller = dynamic_cast<BfsIndirectDagCuller*>(s_DagCuller.get());
+            for (uint32_t passIndex = 0; passIndex < 2; ++passIndex)
+            {
+                if (bfsCuller != nullptr)
+                    bfsCuller->EmitDrawInstancedArgs(gfxContext, passIndex);
+                s_VisRasterizer->RasterizeVisibility(gfxContext, view, frame, passIndex);
+                gfxContext.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Renderer::GetCurrentHZB().GenerateHZB(gfxContext, g_SceneDepthBuffer);
+            }
+        }
+        return;
+    }
 
     if (!FreezeCull || !view.HasHistory())
     {
@@ -1097,10 +1328,21 @@ void Renderer::GenerateObjectVelocity(GraphicsContext& gfxContext, const RenderV
 
     ScopedTimer timer(L"Object Velocity", gfxContext);
     ComputeContext& context = gfxContext.GetComputeContext();
+    auto* vsRasterizer = dynamic_cast<VertexPullingVisRasterizer*>(s_VisRasterizer.get());
+    const bool useVisBufferR32 =
+        (vsRasterizer != nullptr && m_ObjectVelocityProgram->FindBinding("g_VBufferR32") != nullptr);
     const StructuredBuffer& motion = ModelInstanceManager::GetObjectMotionBuffer();
     const ByteAddressBuffer& instances = ModelInstanceManager::GetInstanceConstantsBuffer();
     context.TransitionResource(DrawCommandManager::GetVisibleMeshletBufferGPU(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    context.TransitionResource(g_VisibilityBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (useVisBufferR32)
+    {
+        context.TransitionResource(vsRasterizer->GetVisBufferR32(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        context.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    else
+    {
+        context.TransitionResource(g_VisibilityBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
     ColorBuffer& depth = g_LinearDepth[TemporalEffects::GetFrameIndexMod2()];
     context.TransitionResource(depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     context.TransitionResource(g_VelocityBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1125,7 +1367,15 @@ void Renderer::GenerateObjectVelocity(GraphicsContext& gfxContext, const RenderV
     binder["g_ObjectMotion"].SetRootBufferSRV(motion);
     binder["g_Instances"].SetRootBufferSRV(instances);
     binder["g_VisibleMeshlets"].SetRootBufferSRV(DrawCommandManager::GetVisibleMeshletBufferGPU());
-    binder["g_VBuffer"].SetSRV(g_VisibilityBuffer.GetSRV());
+    if (useVisBufferR32)
+    {
+        binder["g_VBufferR32"].SetSRV(vsRasterizer->GetVisBufferR32().GetSRV());
+        binder["g_SceneDepth"].SetSRV(g_SceneDepthBuffer.GetDepthSRV());
+    }
+    else
+    {
+        binder["g_VBuffer"].SetSRV(g_VisibilityBuffer.GetSRV());
+    }
     binder["g_LinearDepth"].SetSRV(depth.GetSRV());
     binder["g_Velocity"].SetUAV(g_VelocityBuffer.GetUAV());
     binder["g_ReconstructionVelocity"].SetUAV(g_ReconstructionVelocity.GetUAV());

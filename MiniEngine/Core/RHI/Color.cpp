@@ -18,7 +18,6 @@ using DirectX::XMVECTORU32;
 
 uint32_t Color::R11G11B10F(bool RoundToEven) const
 {
-#if 1
     static const float kMaxVal = float(1 << 16);
     static const float kF32toF16 = (1.0 / (1ull << 56)) * (1.0 / (1ull << 56));
 
@@ -48,42 +47,10 @@ uint32_t Color::R11G11B10F(bool RoundToEven) const
     B.u &= 0x0FFC0000;
 
     return R.u >> 17 | G.u >> 6 | B.u << 4;
-
-#else // SSE
-
-    static XMVECTORU32 Scale = { 0x07800000, 0x07800000, 0x07800000, 0 }; // 2^-112
-    static XMVECTORU32 Round1 = { 0x00010000, 0x00010000, 0x00020000, 0 };
-    static XMVECTORU32 Round2 = { 0x0000FFFF, 0x0000FFFF, 0x0001FFFF, 0 };
-    static XMVECTORU32 Mask = { 0x0FFE0000, 0x0FFE0000, 0x0FFC0000, 0 };
-
-    // Treat the values like integers as we clamp to [0, +Inf].  This translates 32-bit specials
-    // to 16-bit specials (while also turning anything greater than MAX_HALF into +INF).
-    __m128i ti = _mm_max_epi32(_mm_castps_si128(m_value), _mm_setzero_si128());
-    ti = _mm_min_epi32(ti, _mm_set1_epi32(0x47800000)); // 2^16 = 65536.0f = INF
-
-    // Bias the exponent by -112 (-127 + 15) to denormalize values < 2^-14
-    ti = _mm_castps_si128(_mm_mul_ps(_mm_castsi128_ps(ti), Scale));
-
-    if (RoundToEven)
-    {
-        // Add 0x10000 when odd, 0x0FFFF when even (before truncating bits)
-        ti = _mm_add_epi32(ti, _mm_max_epi32(_mm_and_si128(_mm_srli_epi32(ti, 1), Round1), Round2));
-    }
-    else //if (RoundToNearest)
-    {
-        ti = _mm_add_epi32(ti, Round1);
-    }
-
-    XMVECTORU32 ret;
-    ret.v = _mm_castsi128_ps(_mm_and_si128(ti, Mask));
-    return ret.u[0] >> 17 | ret.u[1] >> 6 | ret.u[2] << 4;
-
-#endif
 }
 
 uint32_t Color::R9G9B9E5() const
 {
-#if 1
     static const float kMaxVal = float(0x1FF << 7);
     static const float kMinVal = float(1.f / (1 << 16));
 
@@ -119,34 +86,4 @@ uint32_t Color::R9G9B9E5() const
     // bits.  Only red needs to mask them off because green and blue shift
     // it out to the left.
     return E.i | B.i << 18 | G.i << 9 | R.i & 511;
-
-#else // SSE
-
-    // Clamp RGB to [0, 1.FF*2^16]
-    __m128 kMaxVal = _mm_castsi128_ps(_mm_set1_epi32(0x477F8000));
-    __m128 rgb = _mm_min_ps(_mm_max_ps(m_value, _mm_setzero_ps()), kMaxVal);
-
-    // Compute the maximum channel, no less than 1.0*2^-15
-    __m128 kMinVal = _mm_castsi128_ps(_mm_set1_epi32(0x37800000));
-    __m128 MaxChannel = _mm_max_ps(rgb, kMinVal);
-    MaxChannel = _mm_max_ps( _mm_permute_ps(MaxChannel, _MM_SHUFFLE(3, 1, 0, 2)),
-        _mm_max_ps(_mm_permute_ps(MaxChannel, _MM_SHUFFLE(3, 0, 2, 1)), MaxChannel) );
-
-    // Add 15 to the exponent and 0x4000 to the mantissa
-    __m128i kBias15 = _mm_set1_epi32(0x07804000);
-    __m128i kExpMask = _mm_set1_epi32(0x7F800000);
-    __m128i Bias = _mm_and_si128(_mm_add_epi32(_mm_castps_si128(MaxChannel), kBias15), kExpMask);
-
-    // rgb += Bias
-    rgb = _mm_add_ps(rgb, _mm_castsi128_ps(Bias));
-
-    // Exp = (Bias << 4) + 0x10000000;
-    __m128i Exp = _mm_add_epi32(_mm_slli_epi32(Bias, 4), _mm_set1_epi32(0x10000000));
-
-    // Combine words
-    XMVECTORU32 ret;
-    ret.v = _mm_insert_ps(rgb, _mm_castsi128_ps(Exp), 0x30);
-    return ret.u[3] | ret.u[2] << 18 | ret.u[1] << 9 | ret.u[0] & 511;
-
-#endif
 }

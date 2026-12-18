@@ -420,10 +420,15 @@ namespace Graphics
         , m_Textures(std::move(other.m_Textures))
         , m_Mips(std::move(other.m_Mips))
         , m_Tiles(std::move(other.m_Tiles))
+        , m_LightingHeader(other.m_LightingHeader)
+        , m_StaticMinMipMap(std::move(other.m_StaticMinMipMap))
+        , m_HasLightingMetadata(other.m_HasLightingMetadata)
     {
         other.m_FileHandle = nullptr;
         other.m_FileSize = 0;
         other.m_Header = {};
+        other.m_LightingHeader = {};
+        other.m_HasLightingMetadata = false;
     }
 
     NyxVtContainer& NyxVtContainer::operator=(NyxVtContainer&& other) noexcept
@@ -438,9 +443,14 @@ namespace Graphics
             m_Textures = std::move(other.m_Textures);
             m_Mips = std::move(other.m_Mips);
             m_Tiles = std::move(other.m_Tiles);
+            m_LightingHeader = other.m_LightingHeader;
+            m_StaticMinMipMap = std::move(other.m_StaticMinMipMap);
+            m_HasLightingMetadata = other.m_HasLightingMetadata;
             other.m_FileHandle = nullptr;
             other.m_FileSize = 0;
             other.m_Header = {};
+            other.m_LightingHeader = {};
+            other.m_HasLightingMetadata = false;
         }
         return *this;
     }
@@ -458,6 +468,9 @@ namespace Graphics
         m_Textures.clear();
         m_Mips.clear();
         m_Tiles.clear();
+        m_LightingHeader = {};
+        m_StaticMinMipMap.clear();
+        m_HasLightingMetadata = false;
     }
 
     bool NyxVtContainer::IsOpen() const
@@ -772,6 +785,42 @@ namespace Graphics
             }
         }
 
+        if ((m_Header.Flags & kNyxVtFlagHasVlmMetadata) != 0 &&
+            m_Header.LightingHeaderOffset >= sizeof(NyxVtFileHeader) &&
+            m_Header.LightingHeaderOffset + sizeof(NyxVtLightingHeader) <= m_FileSize)
+        {
+            NyxVtLightingHeader lightHdr = {};
+            if (!ReadBytesAt(m_Header.LightingHeaderOffset, &lightHdr, sizeof(lightHdr), outError))
+            {
+                Close();
+                return NyxVtOpenStatus::IoError;
+            }
+            if (lightHdr.Magic != kNyxVtLightingMagic || lightHdr.Version != kNyxVtLightingVersion)
+            {
+                Close();
+                SetError(outError, "Invalid VLM lighting header metadata");
+                return NyxVtOpenStatus::CorruptData;
+            }
+            const uint64_t minMipOffset = m_Header.LightingHeaderOffset + sizeof(NyxVtLightingHeader);
+            if (lightHdr.StaticMinMipByteSize > 0)
+            {
+                if (minMipOffset + lightHdr.StaticMinMipByteSize > m_FileSize)
+                {
+                    Close();
+                    SetError(outError, "Static MinMip table exceeds file size");
+                    return NyxVtOpenStatus::CorruptData;
+                }
+                m_StaticMinMipMap.resize(lightHdr.StaticMinMipByteSize);
+                if (!ReadBytesAt(minMipOffset, m_StaticMinMipMap.data(), lightHdr.StaticMinMipByteSize, outError))
+                {
+                    Close();
+                    return NyxVtOpenStatus::IoError;
+                }
+            }
+            m_LightingHeader = lightHdr;
+            m_HasLightingMetadata = true;
+        }
+
         return NyxVtOpenStatus::Ok;
     }
 
@@ -1040,6 +1089,58 @@ namespace Graphics
             outError);
     }
 
+    bool NyxVtContainer::GetLightingHeader(NyxVtLightingHeader& outHeader) const
+    {
+        if (!IsOpen() || !m_HasLightingMetadata)
+            return false;
+        outHeader = m_LightingHeader;
+        return true;
+    }
+
+    bool NyxVtContainer::ReadStaticMinMipMap(
+        uint32_t textureId,
+        std::vector<uint8_t>& outMinMip,
+        uint32_t& outWidth,
+        uint32_t& outHeight) const
+    {
+        (void)textureId;
+        if (!IsOpen() || !m_HasLightingMetadata)
+            return false;
+        outWidth = m_LightingHeader.StaticMinMipWidth;
+        outHeight = m_LightingHeader.StaticMinMipHeight;
+        outMinMip = m_StaticMinMipMap;
+        return !outMinMip.empty();
+    }
+
+    bool NyxVtContainer::ReadTileWithBorder(
+        uint32_t textureId,
+        uint32_t mip,
+        uint32_t tileX,
+        uint32_t tileY,
+        std::vector<uint8_t>& outBuffer,
+        std::string* outError) const
+    {
+        return ReadTile(textureId, mip, tileX, tileY, outBuffer, outError);
+    }
+
+    bool NyxVtContainer::ReadLockstepTilePair(
+        uint32_t pairId,
+        uint32_t mip,
+        uint32_t tileX,
+        uint32_t tileY,
+        std::vector<uint8_t>& outLayer0,
+        std::vector<uint8_t>& outLayer1,
+        std::string* outError) const
+    {
+        if (!IsOpen() || pairId + 1u >= m_Textures.size())
+        {
+            SetError(outError, "Lockstep pair index out of range");
+            return false;
+        }
+        return ReadTile(pairId, mip, tileX, tileY, outLayer0, outError) &&
+               ReadTile(pairId + 1u, mip, tileX, tileY, outLayer1, outError);
+    }
+
     NyxVtStreamWriter::~NyxVtStreamWriter()
     {
         Abort();
@@ -1064,7 +1165,22 @@ namespace Graphics
         m_TileEntries.clear();
         m_TailBlobs.clear();
         m_TilePayloadBytes = 0;
+        m_LightingHeader = {};
+        m_StaticMinMipMap.clear();
+        m_HasLightingMetadata = false;
         m_Active = false;
+    }
+
+    void NyxVtStreamWriter::SetLightingMetadata(
+        const NyxVtLightingHeader& header,
+        const std::vector<uint8_t>& staticMinMipMap)
+    {
+        m_LightingHeader = header;
+        m_LightingHeader.Magic = kNyxVtLightingMagic;
+        m_LightingHeader.Version = kNyxVtLightingVersion;
+        m_LightingHeader.StaticMinMipByteSize = static_cast<uint32_t>(staticMinMipMap.size());
+        m_StaticMinMipMap = staticMinMipMap;
+        m_HasLightingMetadata = true;
     }
 
     bool NyxVtStreamWriter::Begin(
@@ -1317,6 +1433,12 @@ namespace Graphics
         for (NyxVtTileEntry& tile : m_TileEntries)
             tile.DataOffset += header.TileRegionOffset;
 
+        if (m_HasLightingMetadata)
+        {
+            header.Flags |= kNyxVtFlagHasVlmMetadata;
+            header.LightingHeaderOffset = header.TileRegionOffset + header.TileRegionSize;
+        }
+
         const std::wstring tempPath = m_FinalPath + L".tmp." + std::to_wstring(GetCurrentProcessId()) +
             L"." + std::to_wstring(GetCurrentThreadId());
 
@@ -1376,6 +1498,13 @@ namespace Graphics
                     remaining -= chunk;
                 }
             }
+        }
+
+        if (ok && m_HasLightingMetadata)
+        {
+            ok = WriteAllToFile(hOut, &m_LightingHeader, sizeof(m_LightingHeader), outError);
+            if (ok && !m_StaticMinMipMap.empty())
+                ok = WriteAllToFile(hOut, m_StaticMinMipMap.data(), m_StaticMinMipMap.size(), outError);
         }
 
         if (ok && !FlushFileBuffers(hOut))

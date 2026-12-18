@@ -119,6 +119,12 @@ public:
         return *this;
     }
 
+    ProgramDesc& SetRootSignatureFlags(D3D12_ROOT_SIGNATURE_FLAGS flags)
+    {
+        m_RootSignatureFlags = flags;
+        return *this;
+    }
+
     ProgramDesc& AddRootConstants(const std::string& parameterName)
     {
         ASSERT(!parameterName.empty());
@@ -378,6 +384,12 @@ private:
             else
                 ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         }
+
+        const std::string anchor = "/miniengine/model/shaders/";
+        const size_t anchorPos = normalizedPath.find(anchor);
+        if (anchorPos != std::string::npos)
+            return normalizedPath.substr(anchorPos + 1);
+
         return normalizedPath;
     }
 

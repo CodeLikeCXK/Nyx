@@ -10,6 +10,9 @@ namespace Graphics
 {
     inline constexpr char kNyxVtMagic[8] = { 'N', 'Y', 'X', 'V', 'T', '\0', '\0', '\0' };
     inline constexpr uint32_t kNyxVtVersion = 1u;
+    inline constexpr uint32_t kNyxVtFlagHasVlmMetadata = 1u << 0;
+    inline constexpr uint32_t kNyxVtLightingMagic = 0x4D4C564Eu; // 'NVLM'
+    inline constexpr uint32_t kNyxVtLightingVersion = 1u;
 
     enum class NyxVtCompression : uint8_t
     {
@@ -42,11 +45,28 @@ namespace Graphics
         uint64_t TailRegionSize;
         uint64_t TileRegionOffset;
         uint64_t TileRegionSize;
-        uint64_t Reserved;
+        uint64_t LightingHeaderOffset;
     };
     static_assert(sizeof(NyxVtFileHeader) == 80, "Unexpected NyxVtFileHeader size");
     static_assert(offsetof(NyxVtFileHeader, Version) == 8, "Unexpected Version offset");
     static_assert(offsetof(NyxVtFileHeader, SourceManifestHash) == 32, "Unexpected SourceManifestHash offset");
+
+    struct NyxVtLightingHeader
+    {
+        uint32_t Magic = kNyxVtLightingMagic;
+        uint32_t Version = kNyxVtLightingVersion;
+        uint16_t TileBorderTexels = 4u;
+        uint16_t Reserved = 0u;
+        uint32_t LockstepPairTexId = 1u;
+        uint32_t StaticMinMipWidth = 0u;
+        uint32_t StaticMinMipHeight = 0u;
+        uint32_t StaticMinMipByteSize = 0u;
+        float SunDirection[3] = { 0.0f, -1.0f, 0.0f };
+        float SunColor[3] = { 1.0f, 1.0f, 1.0f };
+        float SunAngularDiameterDeg = 0.533f;
+        float SunToSkyRatio = 1.0f;
+    };
+    static_assert(sizeof(NyxVtLightingHeader) == 60, "Unexpected NyxVtLightingHeader size");
 
     struct NyxVtTextureEntry
     {
@@ -113,6 +133,8 @@ namespace Graphics
         uint32_t TailStoredSize = 0;
         uint32_t TailUncompressedSize = 0;
         NyxVtCompression TailCompression = NyxVtCompression::None;
+        uint16_t TileBorderTexels = 0u;
+        uint32_t LockstepPairTexId = UINT32_MAX;
 
         bool IsValid() const { return Width > 0 && Height > 0 && MipCount > 0 && Format != DXGI_FORMAT_UNKNOWN; }
         bool HasFineTiles() const { return IsValid() && FirstTailMip > 0; }
@@ -159,6 +181,8 @@ namespace Graphics
         int64_t SourceWriteTime = 0;
         uint64_t SourcePathHash = 0;
         bool EnableLZ4 = true;
+        uint16_t TileBorderTexels = 0u;
+        uint32_t LockstepPairTexId = UINT32_MAX;
         std::vector<NyxVtMipSliceInput> Mips;
     };
 
@@ -248,6 +272,29 @@ namespace Graphics
             size_t outBufferSize,
             std::string* outError = nullptr) const;
 
+        bool HasLightingMetadata() const { return m_HasLightingMetadata; }
+        bool GetLightingHeader(NyxVtLightingHeader& outHeader) const;
+        bool ReadStaticMinMipMap(
+            uint32_t textureId,
+            std::vector<uint8_t>& outMinMip,
+            uint32_t& outWidth,
+            uint32_t& outHeight) const;
+        bool ReadTileWithBorder(
+            uint32_t textureId,
+            uint32_t mip,
+            uint32_t tileX,
+            uint32_t tileY,
+            std::vector<uint8_t>& outBuffer,
+            std::string* outError = nullptr) const;
+        bool ReadLockstepTilePair(
+            uint32_t pairId,
+            uint32_t mip,
+            uint32_t tileX,
+            uint32_t tileY,
+            std::vector<uint8_t>& outLayer0,
+            std::vector<uint8_t>& outLayer1,
+            std::string* outError = nullptr) const;
+
     private:
         bool ReadBytesAt(uint64_t offset, void* outBuffer, size_t byteCount, std::string* outError) const;
         bool ReadAndDecodeRegion(
@@ -266,6 +313,9 @@ namespace Graphics
         std::vector<NyxVtTextureEntry> m_Textures;
         std::vector<NyxVtMipEntry> m_Mips;
         std::vector<NyxVtTileEntry> m_Tiles;
+        NyxVtLightingHeader m_LightingHeader = {};
+        std::vector<uint8_t> m_StaticMinMipMap;
+        bool m_HasLightingMetadata = false;
     };
 
     // Streaming writer that encodes one texture at a time and spools tile payloads
@@ -287,6 +337,9 @@ namespace Graphics
             std::string* outError = nullptr);
 
         bool SetTexture(uint32_t textureId, const NyxVtTextureInput& input, std::string* outError = nullptr);
+        void SetLightingMetadata(
+            const NyxVtLightingHeader& header,
+            const std::vector<uint8_t>& staticMinMipMap);
         bool Finalize(std::string* outError = nullptr);
         void Abort();
 
@@ -304,5 +357,8 @@ namespace Graphics
         std::vector<NyxVtMipEntry> m_MipEntries;
         std::vector<NyxVtTileEntry> m_TileEntries;
         std::vector<std::vector<uint8_t>> m_TailBlobs;
+        NyxVtLightingHeader m_LightingHeader = {};
+        std::vector<uint8_t> m_StaticMinMipMap;
+        bool m_HasLightingMetadata = false;
     };
 }

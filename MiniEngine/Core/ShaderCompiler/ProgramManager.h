@@ -10,8 +10,10 @@
 #pragma once
 
 #include "pch.h"
+#include "IShaderBackend.h"
 #include "Program.h"
 
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -21,18 +23,30 @@ public:
     static ProgramManager& Get();
 
     std::shared_ptr<Program> GetProgram(const ProgramDesc& desc, std::string* outBuildLog = nullptr);
+    void SetShaderBackend(std::unique_ptr<IShaderBackend> backend);
     void ClearCache();
+
+    static bool BuildRootSignatureFromReflection(
+        const ProgramDesc& desc,
+        std::vector<ProgramBinding>& bindings,
+        bool usesDescriptorHeapIndexing,
+        RootSignature& rootSignature,
+        std::string& buildLog);
+
+    static bool BuildUnboundedTableRootSig(
+        const ProgramDesc& desc,
+        std::vector<ProgramBinding>& bindings,
+        RootSignature& rootSignature,
+        std::string& buildLog);
 
 private:
     ProgramManager() = default;
 
+    IShaderBackend& EnsureBackend();
     std::shared_ptr<Program> BuildProgram(const ProgramDesc& desc, std::string& buildLog);
-    bool EnsureGlobalSession(std::string& buildLog);
 
     std::mutex m_Mutex;
     uint64_t m_NextVersionId = 1;
     std::unordered_map<std::string, std::shared_ptr<Program>> m_Cache;
-
-    struct SessionState;
-    std::unique_ptr<SessionState> m_SessionState;
+    std::unique_ptr<IShaderBackend> m_Backend;
 };

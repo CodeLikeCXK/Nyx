@@ -148,7 +148,15 @@ void GraphicsPSO::Finalize()
     if (firstCompile)
     {
         ASSERT(m_PSODesc.DepthStencilState.DepthEnable != (m_PSODesc.DSVFormat == DXGI_FORMAT_UNKNOWN));
-        ASSERT_SUCCEEDED( g_Device->CreateGraphicsPipelineState(&m_PSODesc, MY_IID_PPV_ARGS(&m_PSO)) );
+        const HRESULT hr = g_Device->CreateGraphicsPipelineState(&m_PSODesc, MY_IID_PPV_ARGS(&m_PSO));
+        ASSERT_SUCCEEDED(hr);
+        if (FAILED(hr) || m_PSO == nullptr)
+        {
+            Utility::Printf("[PSO] Failed to create graphics PSO '%ws' (hr=0x%08X)\n",
+                m_Name != nullptr ? m_Name : L"(unnamed)", static_cast<unsigned>(hr));
+            s_GraphicsPSOHashMap.erase(HashCode);
+            return;
+        }
         s_GraphicsPSOHashMap[HashCode].Attach(m_PSO);
         m_PSO->SetName(m_Name);
     }
@@ -187,7 +195,15 @@ void ComputePSO::Finalize()
 
     if (firstCompile)
     {
-        ASSERT_SUCCEEDED( g_Device->CreateComputePipelineState(&m_PSODesc, MY_IID_PPV_ARGS(&m_PSO)) );
+        const HRESULT hr = g_Device->CreateComputePipelineState(&m_PSODesc, MY_IID_PPV_ARGS(&m_PSO));
+        ASSERT_SUCCEEDED(hr);
+        if (FAILED(hr) || m_PSO == nullptr)
+        {
+            Utility::Printf("[PSO] Failed to create compute PSO '%ws' (hr=0x%08X)\n",
+                m_Name != nullptr ? m_Name : L"(unnamed)", static_cast<unsigned>(hr));
+            s_ComputePSOHashMap.erase(HashCode);
+            return;
+        }
         s_ComputePSOHashMap[HashCode].Attach(m_PSO);
         m_PSO->SetName(m_Name);
     }
@@ -345,7 +361,15 @@ void MeshShaderPSO::Finalize()
 
     if (firstCompile)
     {
-        ASSERT_SUCCEEDED(g_Device->CreatePipelineState(&streamDesc, MY_IID_PPV_ARGS(&m_PSO)));
+        const HRESULT hr = g_Device->CreatePipelineState(&streamDesc, MY_IID_PPV_ARGS(&m_PSO));
+        ASSERT_SUCCEEDED(hr);
+        if (FAILED(hr) || m_PSO == nullptr)
+        {
+            Utility::Printf("[PSO] Failed to create mesh shader PSO '%ws' (hr=0x%08X)\n",
+                m_Name != nullptr ? m_Name : L"(unnamed)", static_cast<unsigned>(hr));
+            s_MeshShaderPSOHashMap.erase(HashCode);
+            return;
+        }
         s_MeshShaderPSOHashMap[HashCode].Attach(m_PSO);
         m_PSO->SetName(m_Name);
     }

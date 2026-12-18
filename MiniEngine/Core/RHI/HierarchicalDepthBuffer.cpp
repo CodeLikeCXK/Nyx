@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "HierarchicalDepthBuffer.h"
 #include "GpuMemory.h"
 #include "GraphicsCommon.h"
@@ -61,13 +61,21 @@ void HierarchicalDepthBuffer::CreateDerivedViews(ID3D12Device* Device, DXGI_FORM
 	// Create the shader resource view
 	Device->CreateShaderResourceView(Resource, &SRVDesc, m_SRVHandle);
 
-	// Create the UAVs for each mip level (RWTexture2D)
+	// Create the UAVs and per-mip SRVs for each mip level
+	D3D12_SHADER_RESOURCE_VIEW_DESC MipSRVDesc = SRVDesc;
+	MipSRVDesc.Texture2D.MipLevels = 1;
 	for (uint32_t i = 0; i < NumMips; ++i)
 	{
 		if (m_UAVHandle[i].ptr == D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN)
 			m_UAVHandle[i] = Graphics::AllocateDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
 		Device->CreateUnorderedAccessView(Resource, nullptr, &UAVDesc, m_UAVHandle[i]);
+
+		if (m_MipSRVHandle[i].ptr == D3D12_GPU_VIRTUAL_ADDRESS_UNKNOWN)
+			m_MipSRVHandle[i] = Graphics::AllocateDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+		MipSRVDesc.Texture2D.MostDetailedMip = i;
+		Device->CreateShaderResourceView(Resource, &MipSRVDesc, m_MipSRVHandle[i]);
 
 		UAVDesc.Texture2D.MipSlice++;
 	}
@@ -114,9 +122,7 @@ void HierarchicalDepthBuffer::GenerateHZB(CommandContext& BaseContext, const Dep
 
 	ComputeContext& Context = BaseContext.GetComputeContext();
 	Context.SetRootSignature(Graphics::g_CommonRS);
-	Context.TransitionResource(*this, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-
-	Context.SetDynamicDescriptor(1, 0, SrcDepthBuffer.GetDepthSRV());
+	Context.TransitionResource(*this, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
 
 	uint32_t LastLevelWidth = SrcDepthBuffer.GetWidth();
 	uint32_t LastLevelHeight = SrcDepthBuffer.GetHeight();
@@ -128,28 +134,39 @@ void HierarchicalDepthBuffer::GenerateHZB(CommandContext& BaseContext, const Dep
 
 		Context.SetPipelineState(Graphics::g_GenerateHZBPSO);
 
-		uint32_t NumMips;
+		uint32_t NumMips = 0;
 		_BitScanReverse((unsigned long*)&NumMips, DstWidth | DstHeight);
-		NumMips = std::min(NumMips + 1u, 4u);
+		NumMips = std::min(NumMips + 1u, std::min(4u, m_NumMipMaps - TopMip));
 
 		if (TopMip > 0)
-		{
-			Context.SetDynamicDescriptor(1, 0, m_SRVHandle);
-			Context.SetConstants(0, TopMip-1, NumMips, LastLevelWidth, LastLevelHeight);
-		}
+			Context.SetDynamicDescriptor(1, 0, m_MipSRVHandle[TopMip - 1]);
 		else
-		{
-			Context.SetConstants(0, TopMip, NumMips, LastLevelWidth, LastLevelHeight);
-		}
+			Context.SetDynamicDescriptor(1, 0, SrcDepthBuffer.GetDepthSRV());
 
-		Context.SetDynamicDescriptors(2, 0, NumMips, m_UAVHandle + TopMip);
+		Context.SetConstants(0, 0u, NumMips, LastLevelWidth, LastLevelHeight);
+
+		D3D12_CPU_DESCRIPTOR_HANDLE uavHandles[4];
+		for (uint32_t i = 0; i < 4; ++i)
+			uavHandles[i] = m_UAVHandle[TopMip + std::min(i, NumMips - 1u)];
+		Context.SetDynamicDescriptors(2, 0, 4, uavHandles);
+
 		Context.Dispatch2D(DstWidth, DstHeight);
-		Context.InsertUAVBarrier(*this);
-		LastLevelWidth = DstWidth;
-		LastLevelHeight = DstHeight;
+
+		for (uint32_t mip = TopMip; mip < TopMip + NumMips; ++mip)
+		{
+			Context.TransitionSubresource(*this, mip,
+				D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+				D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		}
+		Context.FlushResourceBarriers();
+
+		const uint32_t lastWrittenMip = TopMip + NumMips - 1u;
+		LastLevelWidth = std::max(m_Width >> lastWrittenMip, 1u);
+		LastLevelHeight = std::max(m_Height >> lastWrittenMip, 1u);
 		TopMip += NumMips;
 	}
 
+	Context.SetTrackedResourceState(*this, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 	Context.TransitionResource(*this, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
 		D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 }

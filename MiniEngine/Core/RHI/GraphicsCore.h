@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright (c) Microsoft. All rights reserved.
 // This code is licensed under the MIT License (MIT).
 // THIS CODE IS PROVIDED *AS IS* WITHOUT WARRANTY OF
@@ -18,6 +18,7 @@
 #include "DescriptorHeap.h"
 #include "RootSignature.h"
 #include "GraphicsCommon.h"
+#include "DeviceCaps.h"
 
 class CommandListManager;
 class ContextManager;
@@ -31,7 +32,10 @@ namespace Graphics
     using namespace Microsoft::WRL;
 
     void Initialize(bool RequireDXRSupport=false);
+    bool InitializeHeadless(bool useWarp = false);
     void Shutdown(void);
+    void ShutdownHeadless(void);
+    const DeviceCaps& GetDeviceCaps();
 
     struct VideoMemoryInfo
     {
@@ -70,6 +74,7 @@ namespace Graphics
     bool QueryUnalignedBlockTexturesSupported(ID3D12Device* pDevice);
 
     extern ID3D12Device2* g_Device;
+    extern DeviceCaps g_DeviceCaps;
     extern CommandListManager g_CommandManager;
     extern ContextManager g_ContextManager;
 

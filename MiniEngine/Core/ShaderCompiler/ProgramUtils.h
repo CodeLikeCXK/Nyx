@@ -45,6 +45,8 @@ namespace ProgramUtils
 
     D3D12_ROOT_SIGNATURE_FLAGS GetBindlessRootSignatureFlags(BindlessMode bindlessMode);
     ProgramDesc& AddBindlessRootSignatureFlags(ProgramDesc& desc, BindlessMode bindlessMode);
+    bool ShouldUseSm62Shaders();
+    void ConfigureSm62Desc(ProgramDesc& desc);
 
     std::shared_ptr<Program> GetProgram(
         const ProgramDesc& desc,

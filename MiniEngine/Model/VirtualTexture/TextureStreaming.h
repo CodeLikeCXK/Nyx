@@ -1,5 +1,6 @@
 #pragma once
 
+#include "IVtSystem.h"
 #include "SparseTexture.h"
 #include "TextureFeedback.h"
 
@@ -8,8 +9,23 @@
 class CommandContext;
 class Model;
 
+namespace Graphics
+{
+    struct DeviceCaps;
+}
+
+namespace Graphics { class NyxVtContainer; }
+
 namespace TextureStreaming
 {
+    class ToasterSoftwareVtSystem;
+    struct LockstepVlmRegistration
+    {
+        uint32_t PairId = 0;
+        uint32_t Layer0TexId = 0;
+        uint32_t Layer1TexId = 0;
+        uint32_t PoolCapMiB = 32;
+    };
     struct StreamingStats
     {
         bool Initialized = false;
@@ -25,6 +41,10 @@ namespace TextureStreaming
 
     bool IsVirtualTexturingEnabled();
 
+    void SetVtSystemBackend(const Graphics::DeviceCaps& caps);
+    IVtSystem* GetActiveVtSystem();
+    bool RegisterLockstepVlmStack(const LockstepVlmRegistration& vlm);
+
     void InitializeSceneStreaming(const Model& model);
     void EndSceneStreaming();
     void Shutdown();
@@ -35,4 +55,9 @@ namespace TextureStreaming
     uint32_t GetUploadVersion();
     float GetAdaptiveMipBias();
     StreamingStats GetStats();
+
+    bool AttachVlmContainer(const std::shared_ptr<Graphics::NyxVtContainer>& container);
+    void DetachVlmContainer();
+    void TransitionVlmResourcesToShaderResource(CommandContext& ctx);
+    ToasterSoftwareVtSystem* GetToasterSoftwareVtSystem();
 }

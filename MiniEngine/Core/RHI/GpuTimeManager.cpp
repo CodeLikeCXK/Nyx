@@ -76,22 +76,39 @@ uint32_t GpuTimeManager::NewTimer(void)
 
 void GpuTimeManager::StartTimer(CommandContext& Context, uint32_t TimerIdx)
 {
+    if (sm_QueryHeap == nullptr)
+        return;
     Context.InsertTimeStamp(sm_QueryHeap, TimerIdx * 2);
 }
 
 void GpuTimeManager::StopTimer(CommandContext& Context, uint32_t TimerIdx)
 {
+    if (sm_QueryHeap == nullptr)
+        return;
     Context.InsertTimeStamp(sm_QueryHeap, TimerIdx * 2 + 1);
 }
 
 void GpuTimeManager::BeginReadBack(void)
 {
+    if (sm_QueryHeap == nullptr)
+        return;
     Graphics::g_CommandManager.WaitForFence(sm_Fence);
 
     D3D12_RANGE Range;
     Range.Begin = 0;
-    Range.End = (sm_NumTimers * 2) * sizeof(uint64_t);
-    ASSERT_SUCCEEDED(sm_ReadBackBuffer.GetResource()->Map(0, &Range, reinterpret_cast<void**>(&sm_TimeStampBuffer)));
+    Range.End = static_cast<SIZE_T>(std::min(sm_NumTimers, sm_MaxNumTimers)) * 2 * sizeof(uint64_t);
+    const HRESULT hr = sm_ReadBackBuffer.GetResource()->Map(0, &Range, reinterpret_cast<void**>(&sm_TimeStampBuffer));
+    ASSERT_SUCCEEDED(hr);
+    if (FAILED(hr) || sm_TimeStampBuffer == nullptr)
+    {
+        const HRESULT removed = (Graphics::g_Device != nullptr) ? Graphics::g_Device->GetDeviceRemovedReason() : S_OK;
+        Utility::Printf("[GpuTimeManager] BeginReadBack Map failed (hr=0x%08X, deviceRemoved=0x%08X, numTimers=%u)\n",
+            static_cast<unsigned>(hr), static_cast<unsigned>(removed), sm_NumTimers);
+        sm_TimeStampBuffer = nullptr;
+        sm_ValidTimeStart = 0ull;
+        sm_ValidTimeEnd = 0ull;
+        return;
+    }
 
     sm_ValidTimeStart = sm_TimeStampBuffer[0];
     sm_ValidTimeEnd = sm_TimeStampBuffer[1];
@@ -106,20 +123,26 @@ void GpuTimeManager::BeginReadBack(void)
 
 void GpuTimeManager::EndReadBack(void)
 {
-    sm_ReadBackBuffer.Unmap();
-    sm_TimeStampBuffer = nullptr;
+    if (sm_QueryHeap == nullptr)
+        return;
+    if (sm_TimeStampBuffer != nullptr)
+    {
+        sm_ReadBackBuffer.Unmap();
+        sm_TimeStampBuffer = nullptr;
+    }
 
+    const uint32_t timerCount = std::min(sm_NumTimers, sm_MaxNumTimers);
     CommandContext& Context = CommandContext::Begin();
     Context.InsertTimeStamp(sm_QueryHeap, 1);
-    Context.ResolveTimeStamps(sm_ReadBackBuffer.GetResource(), sm_QueryHeap, sm_NumTimers * 2);
+    Context.ResolveTimeStamps(sm_ReadBackBuffer.GetResource(), sm_QueryHeap, timerCount * 2);
     Context.InsertTimeStamp(sm_QueryHeap, 0);
     sm_Fence = Context.Finish();
 }
 
 float GpuTimeManager::GetTime(uint32_t TimerIdx)
 {
-    ASSERT(sm_TimeStampBuffer != nullptr, "Time stamp readback buffer is not mapped");
-    ASSERT(TimerIdx < sm_NumTimers, "Invalid GPU timer index");
+    if (sm_TimeStampBuffer == nullptr || TimerIdx >= sm_NumTimers || TimerIdx >= sm_MaxNumTimers)
+        return 0.0f;
 
     uint64_t TimeStamp1 = sm_TimeStampBuffer[TimerIdx * 2];
     uint64_t TimeStamp2 = sm_TimeStampBuffer[TimerIdx * 2 + 1];

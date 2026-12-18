@@ -1,4 +1,5 @@
 #include "VirtualShadowMap.h"
+#include "SceneManifest.h"
 #include "VirtualShadowMapCullShared.h"
 
 #include "CommandBucketer.h"
@@ -2784,3 +2785,36 @@ namespace Renderer::VirtualShadowMap
         samplingConstants["SmrtFreezeNoise"].Set(static_cast<uint32_t>(s_SmrtFreezeNoise));
     }
 } // namespace Renderer::VirtualShadowMap
+
+namespace Renderer
+{
+    void VsmShadowBackend::PrepareShadowViews(
+        GraphicsContext& ctx,
+        const RenderView& view,
+        const DirectionalSunParams& sun)
+    {
+        (void)sun;
+        m_ActiveClipmapId = VirtualShadowMap::kInvalidViewId;
+        if (VirtualShadowMap::GetViewCount() > 0u)
+        {
+            VirtualShadowMap::MarkRequestedPages(ctx, view);
+            VirtualShadowMap::AllocateRequestedPages(ctx);
+            VirtualShadowMap::BuildPhysicalPageRenderData(ctx);
+        }
+    }
+
+    void VsmShadowBackend::RenderShadows(
+        GraphicsContext& ctx,
+        const FrameConstants& frame)
+    {
+        VirtualShadowMap::RenderDirectionalPhysicalPagesDepth(ctx, frame);
+    }
+
+    void VsmShadowBackend::BindSamplingResources(
+        ComputeContext& ctx,
+        ProgramBinder& binder)
+    {
+        if (VirtualShadowMap::IsInitialized())
+            VirtualShadowMap::BindSamplingResources(ctx, binder);
+    }
+}

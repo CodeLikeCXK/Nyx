@@ -11,10 +11,11 @@
 #include "ModelInstanceManager.h"
 #include "lz4.h"
 
+#include "Math/SimdPlatform.h"
+#include "DeviceCaps.h"
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
-#include <intrin.h>
 #include <cstring>
 #include <thread>
 #include <mutex>
@@ -111,6 +112,8 @@ namespace GeometryStreaming
 	};
 	constexpr uint32_t kMaxPendingPages = 128;
 	constexpr uint32_t kMaxUploadPagesPerFrame = 64;
+	ChunkBudgetConfig s_ConfiguredBudget = { Renderer::kChunkSizeInBytes, kMaxUploadPagesPerFrame, kMaxPendingPages };
+	ChunkBudgetConfig s_ActiveBudget = { Renderer::kChunkSizeInBytes, kMaxUploadPagesPerFrame, kMaxPendingPages };
 	uint32_t m_PendingPageCount = 0;
 
 	static void SyncMemoryAndAddressTable(uint32_t frameIndex,
@@ -256,7 +259,7 @@ namespace GeometryStreaming
         const uint32_t margin = (pressure == Graphics::VideoMemoryPressure::OverBudget)
             ? 0u : (m_SlotsPerChunk * kCompactionMarginChunks);
         const uint64_t pendingDemand = std::min<uint64_t>(
-            kMaxPendingPages, static_cast<uint64_t>(m_PendingPageCount) + m_PagesToLoad.size());
+            s_ActiveBudget.MaxPendingPages, static_cast<uint64_t>(m_PendingPageCount) + m_PagesToLoad.size());
         const uint64_t requiredFree = static_cast<uint64_t>(candidateLive) + margin + pendingDemand;
         if (CountRelocationTargetFreeSlots(candidate) < requiredFree)
             return INVALID_CHUNK_INDEX;
@@ -286,7 +289,7 @@ namespace GeometryStreaming
             s_ChunkLifetimes.back().Descriptor = descriptor;
         }
         auto& chunk = m_GeometryChunksGPU[index];
-        const HRESULT result = chunk.TryCreate(L"Geometry Chunk", Renderer::kChunkSizeInBytes / 4, 4, nullptr, GpuMemoryPool::VgGeometryChunks);
+        const HRESULT result = chunk.TryCreate(L"Geometry Chunk", s_ActiveBudget.ChunkSizeBytes / 4, 4, nullptr, GpuMemoryPool::VgGeometryChunks);
         if (FAILED(result))
         {
             if (result != s_LastAllocationResult)
@@ -307,7 +310,7 @@ namespace GeometryStreaming
         lifetime.Draining = false;
         Graphics::g_Device->CopyDescriptorsSimple(1, Renderer::s_TextureHeap[lifetime.Descriptor],
             chunk.GetSRV(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        s_AllocatedBytes += Renderer::kChunkSizeInBytes;
+        s_AllocatedBytes += s_ActiveBudget.ChunkSizeBytes;
         lifetime.FreeSlots.resize(m_SlotsPerChunk);
         for (uint32_t i = 0u; i < m_SlotsPerChunk; ++i)
             lifetime.FreeSlots[i] = m_SlotsPerChunk - 1u - i;
@@ -334,7 +337,7 @@ namespace GeometryStreaming
             {
                 lifetime.RetiredChunk.Reset();
                 lifetime.Fence = 0u;
-                s_AllocatedBytes -= Renderer::kChunkSizeInBytes;
+                s_AllocatedBytes -= s_ActiveBudget.ChunkSizeBytes;
                 LogChunkStats(L"released chunk");
                 break;
             }
@@ -608,7 +611,7 @@ namespace GeometryStreaming
             {
                 std::lock_guard<std::mutex> lock(m_CompletedMutex);
                 for (auto& buffer : buffers)
-                    if (buffer.size() == Renderer::kPageSizeInBytes && m_FreeBuffers.size() < kMaxPendingPages)
+                    if (buffer.size() == Renderer::kPageSizeInBytes && m_FreeBuffers.size() < s_ActiveBudget.MaxPendingPages)
                         m_FreeBuffers.push_back(std::move(buffer));
             }
             buffers.clear();
@@ -667,7 +670,7 @@ namespace GeometryStreaming
                 }
                 {
                     std::lock_guard<std::mutex> lock(m_CompletedMutex);
-                    if (discarded.size() == Renderer::kPageSizeInBytes && m_FreeBuffers.size() < kMaxPendingPages)
+                    if (discarded.size() == Renderer::kPageSizeInBytes && m_FreeBuffers.size() < s_ActiveBudget.MaxPendingPages)
                         m_FreeBuffers.push_back(std::move(discarded));
                     m_Completed.push_back(std::move(result));
                 }
@@ -707,9 +710,9 @@ namespace GeometryStreaming
         for (uint32_t wordIndex = 0; wordIndex < wordCount; ++wordIndex)
         {
             uint32_t word = words[wordIndex];
-            unsigned long bit;
-            while (_BitScanForward(&bit, word))
+            while (word != 0u)
             {
+                const unsigned long bit = SimdPlatform::BitScanForward32(word);
                 const uint32_t shift = bit & ~1u;
                 const uint32_t group = wordIndex * GEOMETRY_REQUEST_GROUPS_PER_WORD + shift / 2u;
                 const uint8_t mask = uint8_t((word >> shift) & GEOMETRY_REQUEST_MASK);
@@ -773,7 +776,7 @@ namespace GeometryStreaming
     {
         // Reserve capacity by count, including completed pages awaiting upload.
         const bool allowGrow = (pressure == Graphics::VideoMemoryPressure::Ample);
-        if (m_PendingPageCount >= kMaxPendingPages || !EnsureFreeSlots(m_PendingPageCount + 1, allowGrow))
+        if (m_PendingPageCount >= s_ActiveBudget.MaxPendingPages || !EnsureFreeSlots(m_PendingPageCount + 1, allowGrow))
             return false;
         s_IO.Enqueue(MakePageReadRequest(model, pageIndex));
         m_PageTableCPU[pageIndex].IsLoading = true;
@@ -872,6 +875,28 @@ namespace GeometryStreaming
 
 }
 
+void GeometryStreaming::ConfigureChunkBudget(const Graphics::DeviceCaps& caps)
+{
+    if (caps.IsUMA || caps.Tier == Graphics::FeatureTier::Compatibility)
+    {
+        const bool veryTight = (caps.LocalBudgetBytes > 0 && caps.LocalBudgetBytes <= 1024ull * 1024ull * 1024ull);
+        s_ConfiguredBudget.ChunkSizeBytes = veryTight ? (8u * 1024u * 1024u) : (16u * 1024u * 1024u);
+        s_ConfiguredBudget.MaxUploadPagesPerFrame = veryTight ? 4u : 8u;
+        s_ConfiguredBudget.MaxPendingPages = 32u;
+    }
+    else
+    {
+        s_ConfiguredBudget.ChunkSizeBytes = Renderer::kChunkSizeInBytes;
+        s_ConfiguredBudget.MaxUploadPagesPerFrame = kMaxUploadPagesPerFrame;
+        s_ConfiguredBudget.MaxPendingPages = kMaxPendingPages;
+    }
+}
+
+GeometryStreaming::ChunkBudgetConfig GeometryStreaming::GetChunkBudgetConfig()
+{
+    return s_ConfiguredBudget;
+}
+
 uint32_t GeometryStreaming::GetUploadVersion()
 {
 	return s_UploadVersion;
@@ -937,7 +962,8 @@ bool GeometryStreaming::Initialize(const Model& model)
 		m_FenceValues[i] = 0;
 	}
 
-	m_SlotsPerChunk = Renderer::kChunkSizeInBytes / Renderer::kPageSizeInBytes;
+	s_ActiveBudget = s_ConfiguredBudget;
+	m_SlotsPerChunk = s_ActiveBudget.ChunkSizeBytes / Renderer::kPageSizeInBytes;
 	s_FreeSlotCount = 0;
 	m_GeometryChunksGPU.clear();
     s_AllocatedBytes = 0;
@@ -1209,7 +1235,7 @@ void GeometryStreaming::SyncMemoryAndAddressTable(uint32_t frameIndex,
         // Failed pages remain nonresident; fresh GPU feedback may request them again.
         m_PageTableCPU[page.PageIndex].IsLoading = false;
         --m_PendingPageCount;
-        if (uploadedPages == kMaxUploadPagesPerFrame) break;
+        if (uploadedPages == s_ActiveBudget.MaxUploadPagesPerFrame) break;
         hasPage = s_IO.TryPopCompleted(page);
     }
     s_IO.RecycleBuffers(m_RecycledPageBuffers);

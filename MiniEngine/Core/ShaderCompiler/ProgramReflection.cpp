@@ -11,6 +11,8 @@
 #include "ProgramReflection.h"
 
 #include "ProgramDesc.h"
+
+#if !defined(NYX_ENABLE_RUNTIME_SLANG) || NYX_ENABLE_RUNTIME_SLANG
 #include "slang.h"
 
 #include <algorithm>
@@ -25,6 +27,27 @@ namespace
     {
         buildLog += line;
         buildLog += "\n";
+    }
+
+    ProgramScalarType MapSlangScalarType(slang::TypeReflection::ScalarType scalarType)
+    {
+        switch (scalarType)
+        {
+        case slang::TypeReflection::ScalarType::Void:    return ProgramScalarType::Void;
+        case slang::TypeReflection::ScalarType::Bool:    return ProgramScalarType::Bool;
+        case slang::TypeReflection::ScalarType::Int32:   return ProgramScalarType::Int32;
+        case slang::TypeReflection::ScalarType::UInt32:  return ProgramScalarType::UInt32;
+        case slang::TypeReflection::ScalarType::Int64:   return ProgramScalarType::Int64;
+        case slang::TypeReflection::ScalarType::UInt64:  return ProgramScalarType::UInt64;
+        case slang::TypeReflection::ScalarType::Float16: return ProgramScalarType::Float16;
+        case slang::TypeReflection::ScalarType::Float32: return ProgramScalarType::Float32;
+        case slang::TypeReflection::ScalarType::Float64: return ProgramScalarType::Float64;
+        case slang::TypeReflection::ScalarType::Int8:    return ProgramScalarType::Int8;
+        case slang::TypeReflection::ScalarType::UInt8:   return ProgramScalarType::UInt8;
+        case slang::TypeReflection::ScalarType::Int16:   return ProgramScalarType::Int16;
+        case slang::TypeReflection::ScalarType::UInt16:  return ProgramScalarType::UInt16;
+        default:                                         return ProgramScalarType::None;
+        }
     }
 
     bool IsKnownSlangValue(size_t value)
@@ -678,7 +701,7 @@ namespace
                 typeKind == slang::TypeReflection::Kind::Matrix ||
                 typeKind == slang::TypeReflection::Kind::Enum)
             {
-                parameter.ScalarType = static_cast<uint32_t>(typeLayout->getScalarType());
+                parameter.ScalarType = static_cast<uint32_t>(MapSlangScalarType(typeLayout->getScalarType()));
                 parameter.RowCount = typeLayout->getRowCount();
                 parameter.ColumnCount = typeLayout->getColumnCount();
             }
@@ -772,16 +795,6 @@ namespace
             uint32_t uniformBindingIndex,
             uint32_t resourceArrayCount)
         {
-            uint32_t elementCount = 0;
-            if (!TryConvertToUint32(typeLayout->getElementCount(), elementCount) || elementCount == 0)
-            {
-                AppendLine(
-                    m_BuildLog,
-                    "[ProgramReflection] Unbounded or unresolved arrays are not supported: '" +
-                    parameterPath + "'.");
-                return false;
-            }
-
             slang::TypeLayoutReflection* elementType = typeLayout->getElementTypeLayout();
             if (elementType == nullptr)
             {
@@ -802,12 +815,41 @@ namespace
                 return false;
             }
 
-            const uint64_t combinedArrayCount =
-                static_cast<uint64_t>(resourceArrayCount) * elementCount;
-            if (combinedArrayCount > std::numeric_limits<uint32_t>::max())
+            uint32_t elementCount = 0;
+            uint64_t combinedArrayCount = 0;
+            const size_t rawElementCount = typeLayout->getElementCount();
+            const bool isUnboundedResourceArray =
+                (rawElementCount == SLANG_UNBOUNDED_SIZE || rawElementCount == 0) &&
+                resourceArrayCount == 1u &&
+                (elementType->getKind() == slang::TypeReflection::Kind::Resource ||
+                 elementType->getKind() == slang::TypeReflection::Kind::TextureBuffer ||
+                 elementType->getKind() == slang::TypeReflection::Kind::ShaderStorageBuffer ||
+                 elementType->getKind() == slang::TypeReflection::Kind::SamplerState);
+
+            if (isUnboundedResourceArray)
             {
-                AppendLine(m_BuildLog, "[ProgramReflection] Array is too large: '" + parameterPath + "'.");
-                return false;
+                elementCount = UINT_MAX;
+                combinedArrayCount = UINT_MAX;
+            }
+            else
+            {
+                if (!TryConvertToUint32(rawElementCount, elementCount) || elementCount == 0)
+                {
+                    AppendLine(
+                        m_BuildLog,
+                        "[ProgramReflection] Unbounded or unresolved arrays are not supported: '" +
+                        parameterPath + "' (count=" + std::to_string(rawElementCount) +
+                        ", elemKind=" + std::to_string(static_cast<int>(elementType->getKind())) + ").");
+                    return false;
+                }
+
+                combinedArrayCount =
+                    static_cast<uint64_t>(resourceArrayCount) * elementCount;
+                if (combinedArrayCount >= std::numeric_limits<uint32_t>::max())
+                {
+                    AppendLine(m_BuildLog, "[ProgramReflection] Array is too large: '" + parameterPath + "'.");
+                    return false;
+                }
             }
 
             ProgramParameter* arrayParameter = m_Reflection.GetMutableParameter(parameterIndex);
@@ -815,7 +857,11 @@ namespace
                 return false;
 
             arrayParameter->ArrayCount = elementCount;
-            if (!TryGetElementStride(
+            if (isUnboundedResourceArray)
+            {
+                arrayParameter->UniformStride = 0;
+            }
+            else if (!TryGetElementStride(
                 typeLayout,
                 slang::ParameterCategory::Uniform,
                 arrayParameter->UniformStride,
@@ -1184,3 +1230,17 @@ bool ReflectProgramLayout(
     ProgramReflectionBuilder builder(desc, reflection, buildLog);
     return builder.Build(layout);
 }
+#else
+bool ReflectProgramLayout(
+    const ProgramDesc& desc,
+    slang::ShaderReflection* layout,
+    ProgramReflection& reflection,
+    std::string& buildLog)
+{
+    (void)desc;
+    (void)layout;
+    (void)reflection;
+    buildLog += "[ProgramReflection] Runtime Slang reflection is disabled on this build.\n";
+    return false;
+}
+#endif

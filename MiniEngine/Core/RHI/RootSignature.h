@@ -90,14 +90,14 @@ public:
         m_RootParam.DescriptorTable.pDescriptorRanges = new D3D12_DESCRIPTOR_RANGE1[RangeCount];
     }
 
-    void SetTableRange( UINT RangeIndex, D3D12_DESCRIPTOR_RANGE_TYPE Type, UINT Register, UINT Count, UINT Space = 0 )
+    void SetTableRange( UINT RangeIndex, D3D12_DESCRIPTOR_RANGE_TYPE Type, UINT Register, UINT Count, UINT Space = 0, UINT OffsetFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND )
     {
         D3D12_DESCRIPTOR_RANGE1* range = const_cast<D3D12_DESCRIPTOR_RANGE1*>(m_RootParam.DescriptorTable.pDescriptorRanges + RangeIndex);
         range->RangeType = Type;
         range->NumDescriptors = Count;
         range->BaseShaderRegister = Register;
         range->RegisterSpace = Space;
-        range->OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        range->OffsetInDescriptorsFromTableStart = OffsetFromTableStart;
 
 		D3D12_DESCRIPTOR_RANGE_FLAGS Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
 		switch (Type)

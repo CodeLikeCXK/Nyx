@@ -65,6 +65,7 @@ namespace PSOFlags
         kAlphaTest      = 0x040,
         kTwoSided       = 0x080,
         kHasSkin        = 0x100,  // Implies having indices and weights
+        kHasLmUv        = 0x200,  // Deterministic non-overlapping per-mesh lightmap UV
     };
 }
 

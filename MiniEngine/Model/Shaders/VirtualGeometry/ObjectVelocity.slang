@@ -14,7 +14,12 @@ struct ObjectVelocityConstants
 };
 
 ConstantBuffer<ObjectVelocityConstants> g_ObjectVelocity;
+#ifdef VISBUFFER_32BIT
+Texture2D<uint> g_VBufferR32;
+Texture2D<float> g_SceneDepth;
+#else
 Texture2D<uint2> g_VBuffer;
+#endif
 Texture2D<float> g_LinearDepth;
 StructuredBuffer<VisibleMeshletPayload> g_VisibleMeshlets;
 ByteAddressBuffer g_Instances;
@@ -28,11 +33,19 @@ void computeMain(uint2 pixel : SV_DispatchThreadID)
 {
     if (any(pixel >= g_ObjectVelocity.ViewportSize))
         return;
+#ifdef VISBUFFER_32BIT
+    const float surfaceDepth = g_SceneDepth[pixel];
+    const uint visWord = g_VBufferR32[pixel];
+    if (surfaceDepth == 0.0f || visWord == 0xFFFFFFFFu)
+        return;
+    const uint commandIndex = visWord >> 7u;
+#else
     const uint2 visibility = g_VBuffer[pixel];
     if (visibility.y == 0)
         return;
-
+    const float surfaceDepth = asfloat(visibility.y);
     const uint commandIndex = visibility.x >> 7;
+#endif
     const VisibleMeshletPayload payload = g_VisibleMeshlets[commandIndex];
     const InstanceConstant instance = LoadInstanceConstant(g_Instances, payload.InstanceIndex);
     if (instance.MeshBufferIdx >= g_ObjectVelocity.MotionCount)
@@ -51,7 +64,7 @@ void computeMain(uint2 pixel : SV_DispatchThreadID)
 
     const float2 currentPixel = pixel + 0.5;
     const float2 ndc = currentPixel * g_ObjectVelocity.InvViewportSize * float2(2.0, -2.0) + float2(-1.0, 1.0);
-    const float4 worldH = mul(g_ObjectVelocity.InverseViewProjMatrix, float4(ndc, asfloat(visibility.y), 1.0));
+    const float4 worldH = mul(g_ObjectVelocity.InverseViewProjMatrix, float4(ndc, surfaceDepth, 1.0));
     if (!all(isfinite(worldH)) || abs(worldH.w) <= 1e-20)
         return;
     const float4 previousWorld = mul(motion.WorldToPreviousWorld, float4(worldH.xyz / worldH.w, 1.0));

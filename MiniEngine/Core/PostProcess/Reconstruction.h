@@ -9,8 +9,22 @@ struct ReconstructionSettings
     float materialMipBiasOffset = 1.0f;
 };
 
+namespace Graphics
+{
+    struct DeviceCaps;
+}
+
 namespace Reconstruction
 {
+    enum class UpscalerBackendKind : uint8_t
+    {
+        DLSS = 0,
+        TAA = 1,
+        Spatial = 2
+    };
+
+    UpscalerBackendKind SelectUpscalerByCaps(const Graphics::DeviceCaps& caps);
+
     struct Status
     {
         TemporalEffects::Mode actualMode = TemporalEffects::Mode::TAA;

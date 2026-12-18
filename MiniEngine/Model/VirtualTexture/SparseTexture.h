@@ -4,6 +4,7 @@
 #include "DescriptorHeap.h"
 #include "GpuMemory.h"
 #include "GpuResource.h"
+#include "IVtSystem.h"
 #include "NyxVtContainer.h"
 #include "MaterialBindingShared.h"
 
@@ -225,15 +226,30 @@ namespace TextureStreaming
         uint32_t tileY,
         std::string* outError = nullptr);
 
-    bool UploadStandardTile(
-        CommandContext& ctx,
-        const SparseTexture& texture,
-        uint32_t mip,
-        uint32_t tileX,
-        uint32_t tileY,
-        const uint8_t* tileData,
-        size_t tileDataSize,
-        std::string* outError = nullptr);
+        bool UploadStandardTile(
+            CommandContext& ctx,
+            const SparseTexture& texture,
+            uint32_t mip,
+            uint32_t tileX,
+            uint32_t tileY,
+            const uint8_t* tileData,
+            size_t tileDataSize,
+            std::string* outError = nullptr);
+
+        class FullHardwareVtSystem final : public IVtSystem
+        {
+        public:
+            FullHardwareVtSystem() = default;
+            ~FullHardwareVtSystem() override { Shutdown(); }
+
+            void Initialize(const Model& model, const Graphics::DeviceCaps& caps) override;
+            void Shutdown() override;
+
+            bool BeginFeedbackCapture(CommandContext& ctx) override;
+            bool ResolveFeedbackAndStream(CommandContext& ctx) override;
+            bool MapLockstepTilePair(uint32_t pairId, uint32_t mip, uint32_t tileIdx) override;
+            const char* GetName() const override { return "FullHardwareVtSystem (SM 6.5+ Tiled)"; }
+        };
 
     // Module-internal helpers shared by TextureFeedback and TextureStreaming.
     namespace Detail

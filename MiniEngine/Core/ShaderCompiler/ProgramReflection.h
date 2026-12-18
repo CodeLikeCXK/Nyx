@@ -32,6 +32,24 @@ enum class ProgramBindingKind : uint8_t
     StaticSampler
 };
 
+enum class ProgramScalarType : uint32_t
+{
+    None = 0,
+    Void,
+    Bool,
+    Int32,
+    UInt32,
+    Int64,
+    UInt64,
+    Float16,
+    Float32,
+    Float64,
+    Int8,
+    UInt8,
+    Int16,
+    UInt16
+};
+
 // A physical D3D binding range. Resource arrays and arrays of resource-bearing
 // structs share one range per reflected resource leaf.
 struct ProgramBinding
@@ -235,14 +253,22 @@ public:
 
 private:
     friend class ProgramManager;
+    friend class RuntimeSlangBackend;
+    friend class PrecompiledDxilBackend;
+    friend bool SerializeReflection(const ProgramReflection& reflection, std::vector<uint8_t>& outBytes);
+    friend bool DeserializeReflection(const uint8_t* data, size_t size, ProgramReflection& outReflection, std::string& outError);
 
     std::vector<ProgramBinding>& GetMutableBindings() { return m_Bindings; }
+    std::vector<ProgramParameter>& GetMutableParameters() { return m_Parameters; }
 
     std::vector<ProgramBinding> m_Bindings;
     std::unordered_map<std::string, size_t> m_BindingIndicesByName;
     std::vector<ProgramParameter> m_Parameters;
     bool m_UsesDescriptorHeapIndexing = false;
 };
+
+bool SerializeReflection(const ProgramReflection& reflection, std::vector<uint8_t>& outBytes);
+bool DeserializeReflection(const uint8_t* data, size_t size, ProgramReflection& outReflection, std::string& outError);
 
 bool ReflectProgramLayout(
     const ProgramDesc& desc,
