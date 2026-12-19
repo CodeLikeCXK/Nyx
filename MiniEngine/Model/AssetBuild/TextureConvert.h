@@ -48,6 +48,7 @@ struct TextureCompressPolicy
     TextureBcEncoderMode EncoderMode = TextureBcEncoderMode::Auto;
     TextureBcQuality Quality = TextureBcQuality::Fast;
     uint32_t GpuTileChunkDim = 512u;
+    uint32_t MaxTextureDim = 0u;
 };
 
 void SetTextureCompressPolicy(const TextureCompressPolicy& policy);
@@ -62,14 +63,15 @@ inline uint8_t TextureOptions(bool sRGB, bool hasAlpha=false, bool invertY=false
 // Rebuild source-derived DDS caches when stale or incompatible with the converter
 // version/flags (.dds.nyxcache), requested format, or full mip chain.
 // Existing DDS source files and DDS-only packages are kept as authored.
-bool CompileTextureOnDemand(const std::wstring& originalFile, uint32_t flags);
+bool CompileTextureOnDemand(const std::wstring& originalFile, uint32_t flags, uint32_t maxDim = 0u);
 
-// Loads a non-DDS texture such as TGA, PNG, or JPG, then converts it to a more optimal
+// Loads a non-DDS texture such as TGA, PNG, JPG, or KTX2, then converts it to a more optimal
 // DDS format with a full mip chain.  Resultant file has the same path with the file extension
 // changed to "DDS".
 bool ConvertToDDS(
     const std::wstring& filePath,	// UTF8-encoded path to source file
-    uint32_t Flags                  // flags ORed together
+    uint32_t Flags,                 // flags ORed together
+    uint32_t maxDim = 0u
 );
 
 // Build or validate a single-texture .nyxvt container (textureId = 0) with a full BC7 mip chain

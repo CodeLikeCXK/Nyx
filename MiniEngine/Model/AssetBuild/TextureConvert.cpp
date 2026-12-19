@@ -20,10 +20,13 @@
 #include "NyxVtContainer.h"
 #include <d3d11.h>
 #include "DirectXTex.h"
+#include "zstd.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <fstream>
@@ -41,6 +44,349 @@ namespace
     // which applied an extra sRGB encoding to color PNGs without metadata.
     constexpr uint32_t kTextureCacheMagic = 0x4354584e; // NXTC
     constexpr uint32_t kTextureCacheVersion = 1;
+
+    bool IsHdrDxgiFormat(DXGI_FORMAT format)
+    {
+        switch (format)
+        {
+        case DXGI_FORMAT_BC6H_TYPELESS:
+        case DXGI_FORMAT_BC6H_UF16:
+        case DXGI_FORMAT_BC6H_SF16:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+        case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R16_FLOAT:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    uint8_t MapKtxSwizzleChar(char c, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+    {
+        switch (c)
+        {
+        case 'r':
+        case 'R':
+            return r;
+        case 'g':
+        case 'G':
+            return g;
+        case 'b':
+        case 'B':
+            return b;
+        case 'a':
+        case 'A':
+            return a;
+        case '0':
+            return 0u;
+        case '1':
+            return 255u;
+        default:
+            return 0u;
+        }
+    }
+
+    DXGI_FORMAT MapVkFormatToDxgi(uint32_t vkFormat)
+    {
+        switch (vkFormat)
+        {
+        case 37:  return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case 43:  return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        case 97:  return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case 109: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+        case 131: return DXGI_FORMAT_BC1_UNORM;
+        case 132: return DXGI_FORMAT_BC1_UNORM_SRGB;
+        case 133: return DXGI_FORMAT_BC1_UNORM;
+        case 134: return DXGI_FORMAT_BC1_UNORM_SRGB;
+        case 135: return DXGI_FORMAT_BC2_UNORM;
+        case 136: return DXGI_FORMAT_BC2_UNORM_SRGB;
+        case 137: return DXGI_FORMAT_BC3_UNORM;
+        case 138: return DXGI_FORMAT_BC3_UNORM_SRGB;
+        case 139: return DXGI_FORMAT_BC4_UNORM;
+        case 140: return DXGI_FORMAT_BC4_SNORM;
+        case 141: return DXGI_FORMAT_BC5_UNORM;
+        case 142: return DXGI_FORMAT_BC5_SNORM;
+        case 143: return DXGI_FORMAT_BC6H_UF16;
+        case 144: return DXGI_FORMAT_BC6H_SF16;
+        case 145: return DXGI_FORMAT_BC7_UNORM;
+        case 146: return DXGI_FORMAT_BC7_UNORM_SRGB;
+        default:  return DXGI_FORMAT_UNKNOWN;
+        }
+    }
+
+    HRESULT LoadFromKtx2File(
+        const std::wstring& filePath,
+        uint32_t maxDim,
+        bool bInterpretAsSRGB,
+        TexMetadata* outInfo,
+        ScratchImage& outImage)
+    {
+        std::ifstream ifs(std::filesystem::path(filePath), std::ios::binary);
+        if (!ifs.is_open())
+            return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+
+        static constexpr uint8_t kKtx2Magic[12] = {
+            0xAB, 'K', 'T', 'X', ' ', '2', '0', 0xBB, '\r', '\n', 0x1A, '\n'
+        };
+
+#pragma pack(push, 1)
+        struct Ktx2Header
+        {
+            uint8_t  Identifier[12];
+            uint32_t VkFormat;
+            uint32_t TypeSize;
+            uint32_t PixelWidth;
+            uint32_t PixelHeight;
+            uint32_t PixelDepth;
+            uint32_t LayerCount;
+            uint32_t FaceCount;
+            uint32_t LevelCount;
+            uint32_t SupercompressionScheme;
+            uint32_t DfdByteOffset;
+            uint32_t DfdByteLength;
+            uint32_t KvdByteOffset;
+            uint32_t KvdByteLength;
+            uint64_t SgdByteOffset;
+            uint64_t SgdByteLength;
+        };
+        struct Ktx2Level
+        {
+            uint64_t ByteOffset;
+            uint64_t ByteLength;
+            uint64_t UncompressedByteLength;
+        };
+#pragma pack(pop)
+        static_assert(sizeof(Ktx2Header) == 80, "KTX2 header must be 80 bytes");
+        static_assert(sizeof(Ktx2Level) == 24, "KTX2 level entry must be 24 bytes");
+
+        Ktx2Header hdr = {};
+        ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+        if (!ifs.good() || std::memcmp(hdr.Identifier, kKtx2Magic, sizeof(kKtx2Magic)) != 0)
+        {
+            Utility::Printf("Invalid KTX2 header: \"%ws\".\n", filePath.c_str());
+            return E_FAIL;
+        }
+
+        if (hdr.PixelWidth == 0u || hdr.PixelHeight == 0u ||
+            hdr.PixelDepth > 1u || hdr.LayerCount > 1u || hdr.FaceCount > 1u)
+        {
+            Utility::Printf("Unsupported KTX2 dimensions/layers/faces (%ux%ux%u layers=%u faces=%u): \"%ws\".\n",
+                hdr.PixelWidth, hdr.PixelHeight, hdr.PixelDepth, hdr.LayerCount, hdr.FaceCount, filePath.c_str());
+            return E_NOTIMPL;
+        }
+
+        if (hdr.SupercompressionScheme != 0u && hdr.SupercompressionScheme != 2u)
+        {
+            Utility::Printf("Unsupported KTX2 supercompressionScheme=%u (only None=0/Zstd=2 supported): \"%ws\".\n",
+                hdr.SupercompressionScheme, filePath.c_str());
+            return E_NOTIMPL;
+        }
+
+        const DXGI_FORMAT dxgiFmt = MapVkFormatToDxgi(hdr.VkFormat);
+        if (dxgiFmt == DXGI_FORMAT_UNKNOWN)
+        {
+            Utility::Printf("Unsupported KTX2 vkFormat=%u: \"%ws\".\n", hdr.VkFormat, filePath.c_str());
+            return E_NOTIMPL;
+        }
+
+        const uint32_t mipCount = std::max(1u, hdr.LevelCount);
+        std::vector<Ktx2Level> levels(mipCount);
+        ifs.read(reinterpret_cast<char*>(levels.data()), static_cast<std::streamsize>(mipCount * sizeof(Ktx2Level)));
+        if (!ifs.good())
+            return E_FAIL;
+
+        // Parse optional KTXswizzle metadata from key/value data section.
+        bool hasSwizzle = false;
+        char swizzle[4] = { 'r', 'g', 'b', 'a' };
+        if (hdr.KvdByteLength > 0u && hdr.KvdByteLength < (16u * 1024u * 1024u))
+        {
+            std::vector<uint8_t> kvd(hdr.KvdByteLength);
+            ifs.seekg(static_cast<std::streamoff>(hdr.KvdByteOffset), std::ios::beg);
+            ifs.read(reinterpret_cast<char*>(kvd.data()), static_cast<std::streamsize>(hdr.KvdByteLength));
+            if (ifs.good())
+            {
+                size_t cursor = 0u;
+                while (cursor + 4u <= kvd.size())
+                {
+                    uint32_t kvLen = 0u;
+                    std::memcpy(&kvLen, kvd.data() + cursor, 4u);
+                    cursor += 4u;
+                    if (kvLen == 0u || cursor + kvLen > kvd.size())
+                        break;
+
+                    const uint8_t* entry = kvd.data() + cursor;
+                    const uint8_t* nul = static_cast<const uint8_t*>(std::memchr(entry, 0, kvLen));
+                    if (nul != nullptr)
+                    {
+                        const size_t keyLen = static_cast<size_t>(nul - entry);
+                        const size_t valLen = kvLen - keyLen - 1u;
+                        if (keyLen == 10u && std::memcmp(entry, "KTXswizzle", 10u) == 0 && valLen >= 4u)
+                        {
+                            std::memcpy(swizzle, nul + 1u, 4u);
+                            hasSwizzle = true;
+                        }
+                    }
+
+                    cursor += (kvLen + 3u) & ~size_t(3u);
+                }
+            }
+        }
+
+        // Skip leading mips to honor maxDim without even reading oversized mip payloads from disk.
+        uint32_t firstMip = 0u;
+        while (maxDim > 0u && firstMip + 1u < mipCount &&
+               (std::max(1u, hdr.PixelWidth >> firstMip) > maxDim ||
+                std::max(1u, hdr.PixelHeight >> firstMip) > maxDim))
+        {
+            ++firstMip;
+        }
+
+        const size_t outW = std::max(1u, hdr.PixelWidth >> firstMip);
+        const size_t outH = std::max(1u, hdr.PixelHeight >> firstMip);
+        const size_t outMips = static_cast<size_t>(mipCount - firstMip);
+
+        ScratchImage rawImg;
+        HRESULT hr = rawImg.Initialize2D(dxgiFmt, outW, outH, 1, outMips);
+        if (FAILED(hr))
+            return hr;
+
+        std::vector<uint8_t> compBuf;
+        std::vector<uint8_t> rawBuf;
+        for (size_t m = 0; m < outMips; ++m)
+        {
+            const Ktx2Level& lvl = levels[firstMip + m];
+            if (lvl.ByteLength == 0u || lvl.UncompressedByteLength == 0u ||
+                lvl.ByteLength > (512ull * 1024ull * 1024ull) ||
+                lvl.UncompressedByteLength > (512ull * 1024ull * 1024ull))
+            {
+                return E_FAIL;
+            }
+
+            compBuf.resize(static_cast<size_t>(lvl.ByteLength));
+            ifs.seekg(static_cast<std::streamoff>(lvl.ByteOffset), std::ios::beg);
+            ifs.read(reinterpret_cast<char*>(compBuf.data()), static_cast<std::streamsize>(lvl.ByteLength));
+            if (!ifs.good())
+                return E_FAIL;
+
+            const uint8_t* srcData = nullptr;
+            size_t srcSize = 0u;
+            if (hdr.SupercompressionScheme == 2u)
+            {
+                rawBuf.resize(static_cast<size_t>(lvl.UncompressedByteLength));
+                const size_t decBytes = ZSTD_decompress(
+                    rawBuf.data(),
+                    rawBuf.size(),
+                    compBuf.data(),
+                    compBuf.size());
+                if (ZSTD_isError(decBytes))
+                {
+                    Utility::Printf("ZSTD_decompress failed on \"%ws\" mip %zu: %s\n",
+                        filePath.c_str(), firstMip + m, ZSTD_getErrorName(decBytes));
+                    return E_FAIL;
+                }
+                srcData = rawBuf.data();
+                srcSize = decBytes;
+            }
+            else
+            {
+                srcData = compBuf.data();
+                srcSize = compBuf.size();
+            }
+
+            const Image* dstImg = rawImg.GetImage(m, 0, 0);
+            if (dstImg == nullptr)
+                return E_FAIL;
+
+            size_t ktxRowPitch = 0u;
+            size_t ktxSlicePitch = 0u;
+            hr = ComputePitch(dxgiFmt, dstImg->width, dstImg->height, ktxRowPitch, ktxSlicePitch);
+            if (FAILED(hr) || dstImg->rowPitch == 0u)
+                return E_FAIL;
+
+            const size_t rowCount = dstImg->slicePitch / dstImg->rowPitch;
+            const size_t copyBytes = std::min(ktxRowPitch, dstImg->rowPitch);
+            for (size_t row = 0; row < rowCount; ++row)
+            {
+                const size_t srcOff = row * ktxRowPitch;
+                if (srcOff + copyBytes > srcSize)
+                    return E_FAIL;
+                std::memcpy(dstImg->pixels + row * dstImg->rowPitch, srcData + srcOff, copyBytes);
+            }
+        }
+
+        const bool needNormalZ = (!hasSwizzle && dxgiFmt == DXGI_FORMAT_BC5_UNORM);
+        if (hasSwizzle || needNormalZ)
+        {
+            ScratchImage rgbaImg;
+            hr = Decompress(
+                rawImg.GetImages(),
+                rawImg.GetImageCount(),
+                rawImg.GetMetadata(),
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                rgbaImg);
+            if (FAILED(hr))
+            {
+                Utility::Printf("Failed decompressing KTX2 swizzled/normal texture \"%ws\" (%08X).\n",
+                    filePath.c_str(), hr);
+                return hr;
+            }
+
+            for (size_t m = 0; m < rgbaImg.GetImageCount(); ++m)
+            {
+                const Image* img = rgbaImg.GetImage(m, 0, 0);
+                if (img == nullptr)
+                    continue;
+                for (size_t y = 0; y < img->height; ++y)
+                {
+                    uint8_t* row = img->pixels + y * img->rowPitch;
+                    for (size_t x = 0; x < img->width; ++x)
+                    {
+                        uint8_t* px = row + x * 4u;
+                        const uint8_t r = px[0];
+                        const uint8_t g = px[1];
+                        const uint8_t b = px[2];
+                        const uint8_t a = px[3];
+                        if (hasSwizzle)
+                        {
+                            px[0] = MapKtxSwizzleChar(swizzle[0], r, g, b, a);
+                            px[1] = MapKtxSwizzleChar(swizzle[1], r, g, b, a);
+                            px[2] = MapKtxSwizzleChar(swizzle[2], r, g, b, a);
+                            px[3] = MapKtxSwizzleChar(swizzle[3], r, g, b, a);
+                        }
+                        else
+                        {
+                            const float nx = (static_cast<float>(r) / 255.0f) * 2.0f - 1.0f;
+                            const float ny = (static_cast<float>(g) / 255.0f) * 2.0f - 1.0f;
+                            const float nz = std::sqrt(std::max(0.0f, 1.0f - nx * nx - ny * ny));
+                            px[2] = static_cast<uint8_t>(std::clamp(std::lround((nz * 0.5f + 0.5f) * 255.0f), 0l, 255l));
+                            px[3] = 255u;
+                        }
+                    }
+                }
+            }
+            outImage = std::move(rgbaImg);
+        }
+        else
+        {
+            if (!IsHdrDxgiFormat(dxgiFmt))
+            {
+                const DXGI_FORMAT interpreted = bInterpretAsSRGB ? MakeSRGB(dxgiFmt) : MakeLinear(dxgiFmt);
+                if (interpreted != dxgiFmt)
+                    rawImg.OverrideFormat(interpreted);
+            }
+            outImage = std::move(rawImg);
+        }
+
+        if (outInfo != nullptr)
+            *outInfo = outImage.GetMetadata();
+        return S_OK;
+    }
 
     bool IsTextureCacheCurrent(const std::wstring& ddsFile, uint32_t flags)
     {
@@ -489,7 +835,7 @@ namespace
     }
 }
 
-bool CompileTextureOnDemand(const std::wstring& originalFile, uint32_t flags)
+bool CompileTextureOnDemand(const std::wstring& originalFile, uint32_t flags, uint32_t maxDim)
 {
     if (Utility::ToLower(Utility::GetFileExtension(originalFile)) == L"dds")
     {
@@ -526,12 +872,12 @@ bool CompileTextureOnDemand(const std::wstring& originalFile, uint32_t flags)
     if (ddsFileMissing || ddsFileStat.st_mtime < srcFileStat.st_mtime || incompatible)
     {
         Utility::Printf("DDS texture %ws missing, stale, or conversion policy changed. Rebuilding.\n", Utility::RemoveBasePath(originalFile).c_str());
-        return ConvertToDDS(originalFile, flags);
+        return ConvertToDDS(originalFile, flags, maxDim);
     }
     return true;
 }
 
-bool ConvertToDDS( const std::wstring& filePath, uint32_t Flags )
+bool ConvertToDDS( const std::wstring& filePath, uint32_t Flags, uint32_t maxDim )
 {
     bool bInterpretAsSRGB =	GetFlag(kSRGB);
     bool bPreserveAlpha =	GetFlag(kPreserveAlpha);
@@ -602,6 +948,17 @@ bool ConvertToDDS( const std::wstring& filePath, uint32_t Flags )
         return false;
 #endif
     }
+    else if ( ext == L"ktx2" )
+    {
+        const uint32_t effectiveMaxDim = (maxDim > 0u) ? maxDim : GetTextureCompressPolicy().MaxTextureDim;
+        HRESULT hr = LoadFromKtx2File( filePath, effectiveMaxDim, bInterpretAsSRGB, &info, *image );
+        if (FAILED(hr))
+        {
+            Utility::Printf( "Could not load texture \"%ws\" (KTX2: %08X).\n", filePath.c_str(), hr );
+            return false;
+        }
+        isHDR = IsHdrDxgiFormat(info.format);
+    }
     else
     {
         // The material slot determines color space, regardless of PNG metadata.
@@ -617,7 +974,7 @@ bool ConvertToDDS( const std::wstring& filePath, uint32_t Flags )
         }
     }
 
-    if (!isHDR && ext != L"dds")
+    if (!isHDR && ext != L"dds" && ext != L"ktx2")
     {
         // These are already encoded color samples (or raw data samples). Retag
         // without changing the bytes before Convert/GenerateMipMaps; converting
@@ -668,86 +1025,90 @@ bool ConvertToDDS( const std::wstring& filePath, uint32_t Flags )
         tformat = bInterpretAsSRGB ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
     }
 
-    if (bBumpMap)
+    const bool ktx2FastCopy = (ext == L"ktx2" && !bFlipImage && !bBumpMap && IsCompressed(info.format));
+    if (!ktx2FastCopy)
     {
-        std::unique_ptr<ScratchImage> timage(new ScratchImage);
-
-        HRESULT hr = ComputeNormalMap(image->GetImages(), image->GetImageCount(), image->GetMetadata(),
-            CNMAP_CHANNEL_LUMINANCE, 10.0f, tformat, *timage);
-
-        if (FAILED(hr))
-        {
-            Utility::Printf( "Could not compute normal map for \"%ws\" (%08X).\n", filePath.c_str(), hr );
-            return false;
-        }
-        else
-        {
-            image.swap(timage);
-            info.format = tformat;
-        }
-    }
-    else if ( info.format != tformat )
-    {
-        std::unique_ptr<ScratchImage> timage(new ScratchImage);
-
-        // 16-bit PNG and other formats without an sRGB DXGI variant cannot be
-        // retagged above. Explicitly interpret both sides as sRGB so reducing
-        // their bit depth preserves encoded RGB samples (alpha stays linear).
-        const TEX_FILTER_FLAGS conversionFilter = bInterpretAsSRGB && !isHDR && ext != L"dds" ?
-            TEX_FILTER_SRGB : TEX_FILTER_DEFAULT;
-        HRESULT hr = Convert( image->GetImages(), image->GetImageCount(), image->GetMetadata(),
-            tformat, conversionFilter, 0.5f, *timage );
-
-        if (FAILED(hr))
-        {
-            Utility::Printf( "Could not convert \"%ws\" (%08X).\n", filePath.c_str(), hr );
-            return false;
-        }
-        else
-        {
-            image.swap(timage);
-            info.format = tformat;
-        }
-    }
-
-    // Handle mipmaps
-    if (info.mipLevels == 1)
-    {
-        std::unique_ptr<ScratchImage> timage(new ScratchImage);
-
-        HRESULT hr = GenerateMipMaps( image->GetImages(), image->GetImageCount(), image->GetMetadata(), TEX_FILTER_DEFAULT, 0, *timage );
-
-        if (FAILED(hr))
-        {
-            Utility::Printf( "Failing generating mimaps for \"%ws\" (WIC: %08X).\n", filePath.c_str(), hr );
-            return false;
-        }
-        else
-        {
-            image.swap(timage);
-        }
-    }
-
-    // Handle compression
-    if (bBlockCompress)
-    {
-        if (info.width % 4 || info.height % 4)
-        {
-            Utility::Printf( "Texture size (%Iux%Iu) not a multiple of 4 \"%ws\", so skipping compress\n", info.width, info.height, filePath.c_str() );
-        }
-        else
+        if (bBumpMap)
         {
             std::unique_ptr<ScratchImage> timage(new ScratchImage);
 
-            HRESULT hr = CompressTexture(*image, cformat, *timage);
+            HRESULT hr = ComputeNormalMap(image->GetImages(), image->GetImageCount(), image->GetMetadata(),
+                CNMAP_CHANNEL_LUMINANCE, 10.0f, tformat, *timage);
+
             if (FAILED(hr))
             {
-                Utility::Printf( "Failing compressing \"%ws\" (WIC: %08X).\n", filePath.c_str(), hr );
+                Utility::Printf( "Could not compute normal map for \"%ws\" (%08X).\n", filePath.c_str(), hr );
                 return false;
             }
             else
             {
                 image.swap(timage);
+                info.format = tformat;
+            }
+        }
+        else if ( info.format != tformat )
+        {
+            std::unique_ptr<ScratchImage> timage(new ScratchImage);
+
+            // 16-bit PNG and other formats without an sRGB DXGI variant cannot be
+            // retagged above. Explicitly interpret both sides as sRGB so reducing
+            // their bit depth preserves encoded RGB samples (alpha stays linear).
+            const TEX_FILTER_FLAGS conversionFilter = bInterpretAsSRGB && !isHDR && ext != L"dds" && ext != L"ktx2" ?
+                TEX_FILTER_SRGB : TEX_FILTER_DEFAULT;
+            HRESULT hr = Convert( image->GetImages(), image->GetImageCount(), image->GetMetadata(),
+                tformat, conversionFilter, 0.5f, *timage );
+
+            if (FAILED(hr))
+            {
+                Utility::Printf( "Could not convert \"%ws\" (%08X).\n", filePath.c_str(), hr );
+                return false;
+            }
+            else
+            {
+                image.swap(timage);
+                info.format = tformat;
+            }
+        }
+
+        // Handle mipmaps
+        if (info.mipLevels == 1)
+        {
+            std::unique_ptr<ScratchImage> timage(new ScratchImage);
+
+            HRESULT hr = GenerateMipMaps( image->GetImages(), image->GetImageCount(), image->GetMetadata(), TEX_FILTER_DEFAULT, 0, *timage );
+
+            if (FAILED(hr))
+            {
+                Utility::Printf( "Failing generating mimaps for \"%ws\" (WIC: %08X).\n", filePath.c_str(), hr );
+                return false;
+            }
+            else
+            {
+                image.swap(timage);
+            }
+        }
+
+        // Handle compression
+        if (bBlockCompress)
+        {
+            if (info.width % 4 || info.height % 4)
+            {
+                Utility::Printf( "Texture size (%Iux%Iu) not a multiple of 4 \"%ws\", so skipping compress\n", info.width, info.height, filePath.c_str() );
+            }
+            else
+            {
+                std::unique_ptr<ScratchImage> timage(new ScratchImage);
+
+                HRESULT hr = CompressTexture(*image, cformat, *timage);
+                if (FAILED(hr))
+                {
+                    Utility::Printf( "Failing compressing \"%ws\" (WIC: %08X).\n", filePath.c_str(), hr );
+                    return false;
+                }
+                else
+                {
+                    image.swap(timage);
+                }
             }
         }
     }
@@ -844,28 +1205,6 @@ namespace
         return hash;
     }
 
-    bool IsHdrDxgiFormat(DXGI_FORMAT format)
-    {
-        switch (format)
-        {
-        case DXGI_FORMAT_BC6H_TYPELESS:
-        case DXGI_FORMAT_BC6H_UF16:
-        case DXGI_FORMAT_BC6H_SF16:
-        case DXGI_FORMAT_R32G32B32A32_FLOAT:
-        case DXGI_FORMAT_R32G32B32_FLOAT:
-        case DXGI_FORMAT_R16G16B16A16_FLOAT:
-        case DXGI_FORMAT_R11G11B10_FLOAT:
-        case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
-        case DXGI_FORMAT_R32G32_FLOAT:
-        case DXGI_FORMAT_R16G16_FLOAT:
-        case DXGI_FORMAT_R32_FLOAT:
-        case DXGI_FORMAT_R16_FLOAT:
-            return true;
-        default:
-            return false;
-        }
-    }
-
     struct BuiltVtTexture
     {
         uint32_t Width = 0;
@@ -927,6 +1266,12 @@ namespace
         {
             hr = LoadFromTGAFile(filePath.c_str(), &info, *image);
         }
+        else if (ext == L"ktx2")
+        {
+            hr = LoadFromKtx2File(filePath.c_str(), GetTextureCompressPolicy().MaxTextureDim, bInterpretAsSRGB, &info, *image);
+            if (SUCCEEDED(hr))
+                isHdr = IsHdrDxgiFormat(info.format);
+        }
         else
         {
             hr = LoadFromWICFile(filePath.c_str(), WIC_FLAGS_IGNORE_SRGB, &info, *image);
@@ -957,7 +1302,7 @@ namespace
         const size_t fullMipCount = GetFullMipCount(info.width, info.height);
 
         // Fast lossless repack if the source DDS is already BC6H (HDR) or BC7 (LDR) with a complete mip chain.
-        const bool isFastRepackCandidate = ext == L"dds" && !bFlipImage && !bBumpMap && info.mipLevels == fullMipCount &&
+        const bool isFastRepackCandidate = (ext == L"dds" || ext == L"ktx2") && !bFlipImage && !bBumpMap && info.mipLevels == fullMipCount &&
             (isHdr
                 ? (info.format == DXGI_FORMAT_BC6H_UF16 || info.format == DXGI_FORMAT_BC6H_SF16)
                 : (info.format == DXGI_FORMAT_BC7_UNORM || info.format == DXGI_FORMAT_BC7_UNORM_SRGB));
@@ -985,7 +1330,7 @@ namespace
             return true;
         }
 
-        if (!isHdr && ext != L"dds")
+        if (!isHdr && ext != L"dds" && ext != L"ktx2")
         {
             const DXGI_FORMAT interpretedFormat = bInterpretAsSRGB ? MakeSRGB(info.format) : MakeLinear(info.format);
             if (interpretedFormat != info.format && !image->OverrideFormat(interpretedFormat))
@@ -1043,7 +1388,7 @@ namespace
         else if (info.format != workFormat)
         {
             std::unique_ptr<ScratchImage> converted(new ScratchImage);
-            const TEX_FILTER_FLAGS conversionFilter = (!isHdr && bInterpretAsSRGB && ext != L"dds")
+            const TEX_FILTER_FLAGS conversionFilter = (!isHdr && bInterpretAsSRGB && ext != L"dds" && ext != L"ktx2")
                 ? TEX_FILTER_SRGB
                 : TEX_FILTER_DEFAULT;
             hr = Convert(image->GetImages(), image->GetImageCount(), image->GetMetadata(),

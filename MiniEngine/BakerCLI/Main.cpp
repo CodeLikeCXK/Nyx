@@ -58,6 +58,7 @@ namespace
         TextureBcEncoderMode EncoderMode = TextureBcEncoderMode::Auto;
         TextureBcQuality BcQuality = TextureBcQuality::Fast;
         uint32_t GpuChunkDim = 512u;
+        uint32_t MaxTexDim = 0u;
     };
 
     void ComputeSunDirection(float azimuthDeg, float elevationDeg, float outDir[3])
@@ -81,7 +82,7 @@ namespace
             L"Commands:\n"
             L"  cook-mesh       --input <scene.gltf> [--output <scene.mini>] [--force]\n"
             L"  cook-vt         --input <scene.gltf> [--output <scene.nyxvt>] [--force]\n"
-            L"                  [--encoder <auto|gpu|cpu>] [--bc-quality <fast|default|high>] [--gpu-chunk <N>]\n"
+            L"                  [--encoder <auto|gpu|cpu>] [--bc-quality <fast|default|high>] [--gpu-chunk <N>] [--max-tex-dim <N>]\n"
             L"  cook-shaders    [--output <Shaders_sm62.nyxshdr>] [--warp]\n"
             L"  bake-lighting   [--input <scene.gltf>] [--mini <scene.mini>] [--force-gltf] [--probe-only] [--warp] [--verify-runtime]\n"
             L"                  [--atlas-res <N>] [--spp <N>] [--bounces <N>] [--max-proxy-tris <N>]\n"
@@ -99,6 +100,7 @@ namespace
             L"  --encoder <mode>   BC6H/BC7 encoder selection: auto (default), gpu, cpu\n"
             L"  --bc-quality <q>   BC7 quality tier: fast, default (VLM default), high\n"
             L"  --gpu-chunk <N>    Max GPU compression tile edge in pixels (128..1024, default 512)\n"
+            L"  --max-tex-dim <N>  Cap texture max dimension by skipping leading mips (0 = full res)\n"
             L"  --force            Rebuild output even if up to date\n");
     }
 
@@ -175,6 +177,10 @@ namespace
             else if (arg == L"--gpu-chunk" && i + 1 < argc)
             {
                 outOpts.GpuChunkDim = static_cast<uint32_t>(std::wcstoul(argv[++i], nullptr, 10));
+            }
+            else if (arg == L"--max-tex-dim" && i + 1 < argc)
+            {
+                outOpts.MaxTexDim = static_cast<uint32_t>(std::wcstoul(argv[++i], nullptr, 10));
             }
         }
 
@@ -328,12 +334,14 @@ public:
         texPolicy.EncoderMode = opts.EncoderMode;
         texPolicy.Quality = opts.BcQuality;
         texPolicy.GpuTileChunkDim = opts.GpuChunkDim;
+        texPolicy.MaxTextureDim = opts.MaxTexDim;
         SetTextureCompressPolicy(texPolicy);
 
-        std::wprintf(L"[cook-vt] Texture cook starting (encoder=%d, quality=%d, chunk=%u): %ls\n",
+        std::wprintf(L"[cook-vt] Texture cook starting (encoder=%d, quality=%d, chunk=%u, maxDim=%u): %ls\n",
             static_cast<int>(texPolicy.EncoderMode),
             static_cast<int>(texPolicy.Quality),
             texPolicy.GpuTileChunkDim,
+            texPolicy.MaxTextureDim,
             opts.InputPath.c_str());
         glTF::GltfAsset asset(opts.InputPath, false);
         if (!asset.IsValid())

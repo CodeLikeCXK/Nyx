@@ -303,7 +303,7 @@ static bool LoadMaterialsInternal(Model& model,
         std::wstring originalFile = basePath + textureNames[ti];
         // Older .mini caches predate BC7 defaults; upgrade without rebuilding geometry.
         const uint32_t conversionFlags = textureOptions[ti] | kDefaultBC | kQualityBC;
-        CompileTextureOnDemand(originalFile, conversionFlags);
+        CompileTextureOnDemand(originalFile, conversionFlags, perTextureMaxDim[ti]);
 
         std::wstring ddsFile = Utility::RemoveExtension(originalFile) + L".dds";
         model.textures[ti] = TextureManager::LoadDDSFromFile(ddsFile, kMagenta2D, false, perTextureMaxDim[ti]);
