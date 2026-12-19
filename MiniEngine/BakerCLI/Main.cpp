@@ -761,10 +761,21 @@ public:
             d->AddRootBufferSRV("g_TaskQueueStateSRV");
             d->AddRootBufferUAV("g_DrawInstancedArgsUAV");
         }
+        {
+            ProgramDesc* d = addCompute("BfsDagCull SplitVisibleQueue", "VirtualGeometry/BfsDagCull.slang", "splitVisibleQueueMain", ProgramUtils::BindlessMode::ResourceHeap);
+            d->AddRootBufferSRV("g_TaskQueueStateSRV");
+            d->AddRootBufferUAV("g_OpaqueCmdIndicesUAV");
+            d->AddRootBufferUAV("g_AlphaCmdIndicesUAV");
+            d->AddRootBufferUAV("g_SplitDrawArgsUAV");
+        }
 
-        addGraphics("VBufferVS Opaque", "VirtualGeometry/VBufferVS.slang", "vertexMain", "pixelMain", ProgramUtils::BindlessMode::ResourceAndSamplerHeap);
+        {
+            ProgramDesc* d = addGraphics("VBufferVS Opaque", "VirtualGeometry/VBufferVS.slang", "vertexMain", "pixelMain", ProgramUtils::BindlessMode::ResourceAndSamplerHeap);
+            d->AddRootBufferSRV("g_CommandIndexList");
+        }
         {
             ProgramDesc* d = addGraphics("VBufferVS AlphaTest", "VirtualGeometry/VBufferVS.slang", "vertexMain", "pixelMain", ProgramUtils::BindlessMode::ResourceAndSamplerHeap);
+            d->AddRootBufferSRV("g_CommandIndexList");
             d->AddDefine("ALPHA_TEST", "1");
         }
         {
@@ -798,6 +809,11 @@ public:
             d->AddStaticSampler("shadowSampler", Graphics::SamplerShadowDesc);
             d->AddStaticSampler("cubeMapSampler", cubeMapSamplerDesc);
             d->AddStaticSampler("linearSampler", linearSamplerDesc);
+        }
+        {
+            ProgramDesc* d = addGraphics("ProbeSphereDebug",
+                "Lighting/ProbeSphereDebug.slang", "vertexMain", "pixelMain", ProgramUtils::BindlessMode::None);
+            d->AddRootBufferSRV("g_Sh9ProbeGrid");
         }
         {
             ProgramDesc* d = addCompute("Trace4WideBvh", "Baker/Trace4WideBvh.slang", "computeMain", ProgramUtils::BindlessMode::None);

@@ -180,13 +180,40 @@ namespace Renderer
 
     bool IsDiscreteDebugView()
     {
-        // All current non-Lit modes display discrete geometry IDs or VSM state.
-        return ViewMode != 0;
+        // Only discrete geometry ID (1..6) and VSM page/clipmap (7..9) views force native resolution.
+        // Lighting/GI debug views (10..14: CSM, VLM, SH9) stay at internal render resolution.
+        const uint32_t vm = static_cast<uint32_t>(static_cast<int32_t>(ViewMode));
+        return vm >= 1u && vm <= 9u;
     }
 
     uint32_t GetViewMode()
     {
         return static_cast<uint32_t>(static_cast<int32_t>(ViewMode));
+    }
+
+    uint32_t GetViewModeCount()
+    {
+        return static_cast<uint32_t>(_countof(ViewModeLabels));
+    }
+
+    const char* GetViewModeLabel(uint32_t mode)
+    {
+        const uint32_t count = static_cast<uint32_t>(_countof(ViewModeLabels));
+        return ViewModeLabels[std::min(mode, count - 1u)];
+    }
+
+    void SetViewMode(uint32_t mode)
+    {
+        const int32_t count = static_cast<int32_t>(_countof(ViewModeLabels));
+        ViewMode = std::clamp(static_cast<int32_t>(mode), 0, count - 1);
+    }
+
+    void CycleViewMode(int delta)
+    {
+        const int32_t count = static_cast<int32_t>(_countof(ViewModeLabels));
+        const int32_t cur = static_cast<int32_t>(ViewMode);
+        const int32_t next = ((cur + delta) % count + count) % count;
+        ViewMode = next;
     }
 
     bool s_Initialized = false;
@@ -1119,32 +1146,25 @@ void Renderer::RenderVisibility(
             gfxContext.ClearUAV(DrawCommandManager::GetMeshletBatchGPU(), 0);
             gfxContext.TransitionResource(GeometryStreaming::m_GeometryStreamingRequestMaskGPU, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-            for (uint32_t passIndex = 0; passIndex < 2; ++passIndex)
-            {
-                Renderer::InstanceCull(
-                    gfxContext,
-                    view,
-                    frame,
-                    m_InstanceCullProgram[passIndex].get(),
-                    m_InstanceCullPSO[passIndex],
-                    &hzbResources);
-                s_DagCuller->CullScene(gfxContext, view, frame, &hzbResources, passIndex);
-                s_VisRasterizer->RasterizeVisibility(gfxContext, view, frame, passIndex);
-                gfxContext.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                Renderer::GetCurrentHZB().GenerateHZB(gfxContext, g_SceneDepthBuffer);
-            }
+            Renderer::InstanceCull(
+                gfxContext,
+                view,
+                frame,
+                m_InstanceCullNoHZBProgram.get(),
+                m_InstanceCullNoHZBPSO,
+                nullptr,
+                true);
+            s_DagCuller->CullScene(gfxContext, view, frame, nullptr, 0u);
+            s_VisRasterizer->RasterizeVisibility(gfxContext, view, frame, 0u);
+            gfxContext.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
         else
         {
             auto* bfsCuller = dynamic_cast<BfsIndirectDagCuller*>(s_DagCuller.get());
-            for (uint32_t passIndex = 0; passIndex < 2; ++passIndex)
-            {
-                if (bfsCuller != nullptr)
-                    bfsCuller->EmitDrawInstancedArgs(gfxContext, passIndex);
-                s_VisRasterizer->RasterizeVisibility(gfxContext, view, frame, passIndex);
-                gfxContext.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                Renderer::GetCurrentHZB().GenerateHZB(gfxContext, g_SceneDepthBuffer);
-            }
+            if (bfsCuller != nullptr)
+                bfsCuller->EmitDrawInstancedArgs(gfxContext, 0u);
+            s_VisRasterizer->RasterizeVisibility(gfxContext, view, frame, 0u);
+            gfxContext.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
         return;
     }

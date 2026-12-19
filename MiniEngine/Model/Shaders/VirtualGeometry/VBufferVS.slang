@@ -10,6 +10,9 @@ struct VBufferVsConstants
 };
 
 ConstantBuffer<VBufferVsConstants> g_VBufferVS;
+#ifndef DEPTH_ONLY
+StructuredBuffer<uint> g_CommandIndexList;
+#endif
 
 struct VBufferVsOutput
 {
@@ -17,8 +20,10 @@ struct VBufferVsOutput
 #ifndef DEPTH_ONLY
     nointerpolation uint PackedVisId : TEXCOORD0;
 #endif
+#if defined(ALPHA_TEST) || defined(DEPTH_ONLY)
     float2 UV0 : TEXCOORD1;
     nointerpolation uint PackedMaterialInfo : TEXCOORD2;
+#endif
 };
 
 VBufferVsOutput MakeInvalidVsOutput()
@@ -28,8 +33,10 @@ VBufferVsOutput MakeInvalidVsOutput()
 #ifndef DEPTH_ONLY
     output.PackedVisId = 0xFFFFFFFFu;
 #endif
+#if defined(ALPHA_TEST) || defined(DEPTH_ONLY)
     output.UV0 = float2(0.0f, 0.0f);
     output.PackedMaterialInfo = 0xFFFFFFFFu;
+#endif
     return output;
 }
 
@@ -68,10 +75,14 @@ bool ShouldDiscardPixel(float2 uv0, uint packedMaterialInfo, bool isFrontFace)
 [shader("vertex")]
 VBufferVsOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 {
+#ifdef DEPTH_ONLY
     const uint passBaseOffset = (g_VBufferVS.CommandStartOffset != 0u)
         ? GetTaskQueueStateBufferSRV()[0].PassState[0].VisibleMeshletCount
         : 0u;
     const uint commandIndex = passBaseOffset + instanceId;
+#else
+    const uint commandIndex = g_CommandIndexList[instanceId];
+#endif
     const uint triIndex = vertexId / 3u;
     const uint cornerIndex = vertexId % 3u;
 
@@ -114,6 +125,7 @@ VBufferVsOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Ins
     output.PackedVisId = (commandIndex << 7u) | (triIndex & 0x7Fu);
 #endif
 
+#if defined(ALPHA_TEST) || defined(DEPTH_ONLY)
     const uint psoFlags = meshletHeader.GetPSOFlags();
     const uint materialIndex = meshletHeader.GetMaterialBufferIndex();
     const bool isAlphaTest = (psoFlags & PSO_ALPHA_TEST) != 0u;
@@ -147,11 +159,13 @@ VBufferVsOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Ins
     {
         output.UV0 = float2(0.0f, 0.0f);
     }
+#endif
 
     return output;
 }
 
 #ifndef DEPTH_ONLY
+#ifdef ALPHA_TEST
 [shader("pixel")]
 uint pixelMain(VBufferVsOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET0
 {
@@ -160,6 +174,13 @@ uint pixelMain(VBufferVsOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TA
 
     return input.PackedVisId;
 }
+#else
+[shader("pixel")]
+uint pixelMain(VBufferVsOutput input) : SV_TARGET0
+{
+    return input.PackedVisId;
+}
+#endif
 #else
 [shader("pixel")]
 void depthPixelMain(VBufferVsOutput input, bool isFrontFace : SV_IsFrontFace)

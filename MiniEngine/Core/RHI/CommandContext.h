@@ -166,6 +166,8 @@ public:
 
     void SetPredication(ID3D12Resource* Buffer, UINT64 BufferOffset, D3D12_PREDICATION_OP Op);
 
+    D3D12_COMMAND_LIST_TYPE GetType() const { return m_Type; }
+
 protected:
 
     void BindDescriptorHeaps( void );

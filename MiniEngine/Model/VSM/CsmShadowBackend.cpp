@@ -201,6 +201,11 @@ namespace Renderer
 
         if (m_DynamicCastersOnly)
         {
+            if (!m_HasDynamicCasters)
+            {
+                m_ShadowValid = false;
+                return;
+            }
             RenderCascadeDepths(ctx, frame, L"CSM Render Hybrid");
             return;
         }

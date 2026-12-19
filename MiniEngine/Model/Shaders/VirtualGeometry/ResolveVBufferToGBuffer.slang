@@ -123,10 +123,36 @@ float4 SampleTextureWithDerivs(
     return SampleTextureWithDerivs(vsOutput, tex, samp, binding, psoFlags);
 }
 
+float4 SampleMaterialBindingByIndex(
+    in VSOutput vsOutput,
+    uint bindingIdx,
+    uint psoFlags,
+    float4 fallbackValue)
+{
+    if (bindingIdx == 0xFFFFFFFFu)
+        return fallbackValue;
+
+    MaterialTextureBinding binding = GetMaterialTextureBindingBufferSRV()[bindingIdx];
+    if (binding.TextureDescriptorIndex == MATERIAL_INVALID_DESCRIPTOR_INDEX ||
+        binding.SamplerDescriptorIndex == MATERIAL_INVALID_DESCRIPTOR_INDEX)
+    {
+        return fallbackValue;
+    }
+
+#ifdef NYX_SM62_BINDLESS
+    Texture2D<float4> tex = GetSm62MaterialTexture2D(binding.TextureDescriptorIndex);
+#else
+    Texture2D<float4> tex = GetNonUniformResourceDescriptorHandle<Texture2D<float4>>(binding.TextureDescriptorIndex);
+#endif
+    SamplerState samp = GetNonUniformSamplerDescriptor(binding.SamplerDescriptorIndex);
+    return SampleTextureWithDerivs(vsOutput, tex, samp, binding, psoFlags);
+}
+
 float3 ComputeNormal(
     VSOutput vsOutput,
     MaterialConstant materialConstant,
     uint psoFlags,
+    uint normalBindingIdx,
     bool isFrontFacing)
 {
     float normalTextureScale = materialConstant.normalTextureScale;
@@ -135,7 +161,7 @@ float3 ComputeNormal(
     float3 N = (normalLenSq > 1e-12f) ? (vsOutput.normal * rsqrt(normalLenSq)) : float3(0.0f, 1.0f, 0.0f);
     bool flipBackface = !isFrontFacing && ((psoFlags & PSO_TWO_SIDED) != 0u);
 
-    if ((psoFlags & PSO_HAS_TANGENT) == 0u)
+    if ((psoFlags & PSO_HAS_TANGENT) == 0u || normalBindingIdx == 0xFFFFFFFFu)
     {
         return flipBackface ? -N : N;
     }
@@ -152,10 +178,9 @@ float3 ComputeNormal(
     float3 B = cross(N, T) * vsOutput.tangent.w;
 
     // Read normal map and convert to SNORM (TODO:  convert all normal maps to R8G8B8A8_SNORM?)
-    float3 tsNormal = SampleTextureWithDerivs(
+    float3 tsNormal = SampleMaterialBindingByIndex(
         vsOutput,
-        materialConstant,
-        MATERIAL_TEXTURE_USAGE_NORMAL,
+        normalBindingIdx,
         psoFlags,
         float4(0.5f, 0.5f, 1.0f, 1.0f)).rgb * 2.0f - 1.0f;
 
@@ -189,20 +214,52 @@ MaterialProperties GetMaterialProperties(VSOutput vsOutput, MeshletHeader meshle
     float3 emissiveFactor = materialConstant.emissiveFactor;
     float2 metallicRoughnessFactor = materialConstant.metallicRoughnessFactor;
 
+    uint idxBase = 0xFFFFFFFFu;
+    uint idxMR = 0xFFFFFFFFu;
+    uint idxOcc = 0xFFFFFFFFu;
+    uint idxEmi = 0xFFFFFFFFu;
+    uint idxNrm = 0xFFFFFFFFu;
+
+    StructuredBuffer<MaterialTextureBinding> bindingTable = GetMaterialTextureBindingBufferSRV();
+    const uint bindStart = materialConstant.TextureBindingStartIndex;
+    const uint bindCount = min(materialConstant.TextureBindingCount, 16u);
+    for (uint i = 0u; i < bindCount; ++i)
+    {
+        const uint globalIdx = bindStart + i;
+        const uint usage = bindingTable[globalIdx].Usage;
+        if (usage == MATERIAL_TEXTURE_USAGE_BASE_COLOR)
+            idxBase = globalIdx;
+        else if (usage == MATERIAL_TEXTURE_USAGE_METALLIC_ROUGHNESS)
+            idxMR = globalIdx;
+        else if (usage == MATERIAL_TEXTURE_USAGE_OCCLUSION)
+            idxOcc = globalIdx;
+        else if (usage == MATERIAL_TEXTURE_USAGE_EMISSIVE)
+            idxEmi = globalIdx;
+        else if (usage == MATERIAL_TEXTURE_USAGE_NORMAL)
+            idxNrm = globalIdx;
+    }
+
     MaterialProperties MatProps;
-    MatProps.BaseColor = baseColorFactor * SampleTextureWithDerivs(
-        vsOutput, materialConstant, MATERIAL_TEXTURE_USAGE_BASE_COLOR, psoFlags, float4(1.0f, 1.0f, 1.0f, 1.0f));
+    MatProps.BaseColor = baseColorFactor * SampleMaterialBindingByIndex(
+        vsOutput, idxBase, psoFlags, float4(1.0f, 1.0f, 1.0f, 1.0f));
     float2 metallicRoughness = metallicRoughnessFactor *
-        SampleTextureWithDerivs(
-            vsOutput, materialConstant, MATERIAL_TEXTURE_USAGE_METALLIC_ROUGHNESS, psoFlags, float4(1.0f, 1.0f, 1.0f, 1.0f)).bg;
+        SampleMaterialBindingByIndex(
+            vsOutput, idxMR, psoFlags, float4(1.0f, 1.0f, 1.0f, 1.0f)).bg;
     metallicRoughness.y = max(0.001, metallicRoughness.y);
     MatProps.Metallic = metallicRoughness.x;
     MatProps.Roughness = metallicRoughness.y;
-    MatProps.Occlusion = SampleTextureWithDerivs(
-        vsOutput, materialConstant, MATERIAL_TEXTURE_USAGE_OCCLUSION, psoFlags, float4(1.0f, 1.0f, 1.0f, 1.0f)).r;
-    MatProps.Emissive = emissiveFactor * SampleTextureWithDerivs(
-        vsOutput, materialConstant, MATERIAL_TEXTURE_USAGE_EMISSIVE, psoFlags, float4(1.0f, 1.0f, 1.0f, 1.0f)).rgb;
-    MatProps.Normal = ComputeNormal(vsOutput, materialConstant, psoFlags, isFrontFacing);
+    MatProps.Occlusion = SampleMaterialBindingByIndex(
+        vsOutput, idxOcc, psoFlags, float4(1.0f, 1.0f, 1.0f, 1.0f)).r;
+    if (any(emissiveFactor > 0.0f) && idxEmi != 0xFFFFFFFFu)
+    {
+        MatProps.Emissive = emissiveFactor * SampleMaterialBindingByIndex(
+            vsOutput, idxEmi, psoFlags, float4(1.0f, 1.0f, 1.0f, 1.0f)).rgb;
+    }
+    else
+    {
+        MatProps.Emissive = emissiveFactor;
+    }
+    MatProps.Normal = ComputeNormal(vsOutput, materialConstant, psoFlags, idxNrm, isFrontFacing);
     return MatProps;
 }
 
@@ -362,7 +419,11 @@ void computeMain(uint2 DTid : SV_DispatchThreadID)
     if (DTid.x < g_ResolveVBufferToGBuffer.ViewportWidth && DTid.y < g_ResolveVBufferToGBuffer.ViewportHeight)
     {
         const uint viewMode = g_ResolveVBufferToGBuffer.ViewMode;
-        if (viewMode >= VIEW_MODE_SHOW_VSM_PAGE_STATE)
+        const bool isGeometryDebugView =
+            (viewMode >= VIEW_MODE_SHOW_MESHLET_LOD && viewMode <= VIEW_MODE_SHOW_MATERIAL_ID);
+        const bool isVsmDebugView =
+            (viewMode >= VIEW_MODE_SHOW_VSM_PAGE_STATE && viewMode <= VIEW_MODE_SHOW_VSM_DYNAMIC_INVALIDATION);
+        if (isVsmDebugView)
             return;
 
         RWTexture2D<float4> SceneColorUAV = GetSceneColorUAV();
@@ -398,7 +459,7 @@ void computeMain(uint2 DTid : SV_DispatchThreadID)
                 groupByteOffset + sizeof(GroupHeader) + payload.GetMeshletIndex() * sizeof(MeshletHeader));
             vsOutput.meshletIndex = payload.GetMeshletIndex();
 
-            if (viewMode != VIEW_MODE_LIT)
+            if (isGeometryDebugView)
             {
                 float3 debugColor = float3(0.0f, 0.0f, 0.0f);
                 if (viewMode == VIEW_MODE_SHOW_MESHLET_LOD)
@@ -558,7 +619,7 @@ void computeMain(uint2 DTid : SV_DispatchThreadID)
         else
         {
             GetGBufferLMUAV()[DTid] = float2(0.0f, 0.0f);
-            if (viewMode != VIEW_MODE_LIT)
+            if (isGeometryDebugView)
                 SceneColorUAV[DTid] = float4(0.0f, 0.0f, 0.0f, 1.0f);
         }
     }

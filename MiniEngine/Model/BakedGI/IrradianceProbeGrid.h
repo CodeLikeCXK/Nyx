@@ -28,6 +28,7 @@ namespace Renderer
 
         bool IsUploaded() const { return m_Uploaded; }
         uint32_t GetProbeCount() const { return m_ProbeCount; }
+        float GetSphereRadius() const;
         const StructuredBuffer& GetSh9ProbeBuffer() const { return m_Sh9ProbeBuffer; }
 
     private:

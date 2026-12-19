@@ -437,68 +437,6 @@ float3 SampleSh9ProbeGrid(float3 posW, float3 n)
 
     return (sumWeight > 1e-6f) ? (sumIrr / sumWeight) : float3(0.0f);
 }
-
-void TryOverlaySh9ProbeSpheres(uint2 dtId, float sceneDepth, inout float4 colorAccum)
-{
-    if (g_ProbeGridConstants.VisualizeSpheres == 0u || g_ProbeGridConstants.ProbeCount == 0u)
-        return;
-
-    const float3 nearPos = ReconstructWorldPosition(dtId, 1.0f, uint2(ViewportWidth, ViewportHeight), InverseViewProjMatrix);
-    const float3 farPos = ReconstructWorldPosition(dtId, 0.01f, uint2(ViewportWidth, ViewportHeight), InverseViewProjMatrix);
-    const float3 rayOrigin = ViewerPos;
-    const float3 rayDir = normalize(farPos - nearPos);
-
-    const float radius = max(g_ProbeGridConstants.SphereRadius, 0.12f);
-    const float radiusSq = radius * radius;
-    const uint probeLimit = min(g_ProbeGridConstants.ProbeCount, 512u);
-
-    float bestT = 1e30f;
-    uint bestIdx = 0xFFFFFFFFu;
-    [loop]
-    for (uint i = 0u; i < probeLimit; ++i)
-    {
-        const uint base = i * 31u;
-        const float3 center = float3(
-            g_Sh9ProbeGrid[base + 0u],
-            g_Sh9ProbeGrid[base + 1u],
-            g_Sh9ProbeGrid[base + 2u]);
-        const float3 oc = rayOrigin - center;
-        const float b = dot(oc, rayDir);
-        const float c = dot(oc, oc) - radiusSq;
-        const float disc = b * b - c;
-        if (disc > 0.0f)
-        {
-            const float tHit = -b - sqrt(disc);
-            if (tHit > 0.05f && tHit < bestT)
-            {
-                bestT = tHit;
-                bestIdx = i;
-            }
-        }
-    }
-
-    if (bestIdx != 0xFFFFFFFFu)
-    {
-        const float3 hitPos = rayOrigin + rayDir * bestT;
-        const float4 clipPos = mul(ViewProjMatrix, float4(hitPos, 1.0f));
-        const float hitDepth = clipPos.z / max(clipPos.w, 1e-5f);
-        // Reversed-Z depth test against scene geometry (sceneDepth == 0 is sky background).
-        if (hitDepth >= sceneDepth)
-        {
-            const uint base = bestIdx * 31u;
-            const float3 center = float3(
-                g_Sh9ProbeGrid[base + 0u],
-                g_Sh9ProbeGrid[base + 1u],
-                g_Sh9ProbeGrid[base + 2u]);
-            const float validity = g_Sh9ProbeGrid[base + 3u];
-            const float3 sphereN = normalize(hitPos - center);
-            const float3 shColor = (validity <= 0.01f)
-                ? float3(1.0f, 0.0f, 1.0f)
-                : EvaluateSh9IrradianceOverPi(bestIdx, sphereN);
-            colorAccum = float4(shColor, 1.0f);
-        }
-    }
-}
 #endif
 
 [shader("compute")]
@@ -537,13 +475,6 @@ void computeMain(
         {
             if (depth == 0.0f)
             {
-#ifdef NYX_SM62_BINDLESS
-                if (g_DeferredLighting.ShowSh9ProbeSpheres != 0u)
-                {
-                    TryOverlaySh9ProbeSpheres(DTid, depth, colorAccum);
-                    sceneColor[DTid] = colorAccum;
-                }
-#endif
                 return;
             }
 
@@ -619,7 +550,6 @@ void computeMain(
             if (viewMode == VIEW_MODE_SHOW_SH9_PROBES)
             {
                 colorAccum = float4(SampleSh9ProbeGrid(posW, normal), 1.0f);
-                TryOverlaySh9ProbeSpheres(DTid, depth, colorAccum);
                 sceneColor[DTid] = colorAccum;
                 return;
             }
@@ -721,9 +651,6 @@ void computeMain(
                 colorAccum.rgb += EvaluateIBLDiffuse(Surface) * indirectAO * g_DeferredLighting.IBLIntensity;
                 colorAccum.rgb += EvaluateIBLSpecular(Surface) * indirectAO * g_DeferredLighting.IBLIntensity;
             }
-
-            if (g_DeferredLighting.ShowSh9ProbeSpheres != 0u)
-                TryOverlaySh9ProbeSpheres(DTid, depth, colorAccum);
 #else
             // Apply baked AO and runtime SSAO strictly to indirect IBL lighting.
             colorAccum.rgb += EvaluateIBLDiffuse(Surface) * indirectAO * g_DeferredLighting.IBLIntensity;

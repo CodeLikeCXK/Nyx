@@ -127,6 +127,8 @@ namespace Lighting
 
     ComputePSO m_DeferredLightingPSO(L"Deferred Lighting PSO");
     std::shared_ptr<Program> m_DeferredLightingProgram;
+    GraphicsPSO m_ProbeSphereDebugPSO(L"Lighting: SH9 Probe Sphere Debug PSO");
+    std::shared_ptr<Program> m_ProbeSphereDebugProgram;
     StructuredBuffer m_DummySh9ProbeBuffer;
     bool s_LocalLightResourcesInitialized = false;
 
@@ -226,6 +228,29 @@ void Lighting::InitializeResources( void )
 
     ProgramUtils::SetProgram(m_DeferredLightingPSO, *m_DeferredLightingProgram);
     m_DeferredLightingPSO.Finalize();
+
+    if (useSm62)
+    {
+        ProgramDesc probeSphereDesc = ProgramUtils::MakeGraphicsDesc(
+            Renderer::GetModelShaderPath("Lighting/ProbeSphereDebug.slang"),
+            "vertexMain",
+            "pixelMain",
+            ProgramUtils::BindlessMode::None);
+        probeSphereDesc.AddRootBufferSRV("g_Sh9ProbeGrid");
+        m_ProbeSphereDebugProgram = ProgramUtils::GetProgram(
+            probeSphereDesc,
+            "Lighting: ProbeSphereDebug");
+        if (m_ProbeSphereDebugProgram)
+        {
+            m_ProbeSphereDebugPSO.SetRasterizerState(RasterizerTwoSided);
+            m_ProbeSphereDebugPSO.SetDepthStencilState(DepthStateReadOnly);
+            m_ProbeSphereDebugPSO.SetBlendState(BlendDisable);
+            m_ProbeSphereDebugPSO.SetPrimitiveTopologyType(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+            m_ProbeSphereDebugPSO.SetRenderTargetFormat(g_SceneColorBuffer.GetFormat(), g_SceneDepthBuffer.GetFormat());
+            ProgramUtils::SetProgram(m_ProbeSphereDebugPSO, *m_ProbeSphereDebugProgram);
+            m_ProbeSphereDebugPSO.Finalize();
+        }
+    }
 }
 
 void Lighting::CreateRandomLights( const Vector3 minBound, const Vector3 maxBound )
@@ -388,6 +413,8 @@ void Lighting::Shutdown(void)
     m_LightShadowArray.Destroy();
     m_LightShadowTempBuffer.Destroy();
     m_DummySh9ProbeBuffer.Destroy();
+    m_ProbeSphereDebugProgram.reset();
+    m_DeferredLightingProgram.reset();
     s_LocalLightResourcesInitialized = false;
 }
 
@@ -588,6 +615,53 @@ void Lighting::RenderDeferredLighting(
     uint32_t groupCountY = Math::DivideByMultiple(g_SceneColorBuffer.GetHeight(), 8);
 
     Context.Dispatch(groupCountX, groupCountY, 1);
+}
+
+void Lighting::RenderSh9ProbeSpheres(
+    GraphicsContext& gfxContext,
+    const Renderer::RenderView& view)
+{
+    if (!m_ProbeSphereDebugProgram)
+        return;
+
+    const bool showProbes = static_cast<bool>(ShowSh9ProbeSpheres) || (Renderer::GetViewMode() == 13u);
+    if (!showProbes)
+        return;
+
+    const Renderer::ProbeVolumeSystem* probes = Renderer::GetActiveProbeVolumeSystem();
+    if (probes == nullptr || !probes->IsLoaded())
+        return;
+
+    const Renderer::IrradianceProbeGrid* grid = probes->GetIrradianceGrid();
+    if (grid == nullptr || grid->GetProbeCount() == 0u || grid->GetSh9ProbeBuffer().GetResource() == nullptr)
+        return;
+
+    ScopedTimer _prof(L"SH9 Probe Spheres", gfxContext);
+
+    gfxContext.TransitionResource(g_SceneColorBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    gfxContext.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_DEPTH_READ);
+    gfxContext.TransitionResource(
+        const_cast<StructuredBuffer&>(grid->GetSh9ProbeBuffer()),
+        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+    gfxContext.FlushResourceBarriers();
+
+    gfxContext.SetRenderTarget(g_SceneColorBuffer.GetRTV(), g_SceneDepthBuffer.GetDSV_DepthReadOnly());
+    gfxContext.SetViewportAndScissor(view.GetViewport(), view.GetScissor());
+    gfxContext.SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    ProgramBinder binder(*m_ProbeSphereDebugProgram, gfxContext);
+    binder.SetRootSignature();
+    gfxContext.SetPipelineState(m_ProbeSphereDebugPSO);
+
+    ProgramVar cb = binder["g_ProbeSphereDebug"];
+    cb["ViewProjMatrix"].Set(view.GetConstants().ViewProjMatrix);
+    cb["ProbeCount"].Set(grid->GetProbeCount());
+    cb["SphereRadius"].Set(grid->GetSphereRadius());
+    binder.SetRootBufferSRV("g_Sh9ProbeGrid", grid->GetSh9ProbeBuffer());
+    binder.Apply();
+
+    // 12 slices x 6 stacks x 2 tris x 3 verts = 432 vertices per sphere instance.
+    gfxContext.DrawInstanced(432u, grid->GetProbeCount(), 0u, 0u);
 }
 
 void Lighting::RenderLightShadows(

@@ -30,6 +30,8 @@ namespace Renderer
         bool IsDynamicCastersOnly() const { return m_DynamicCastersOnly; }
         void SetSkipRenderForPureBaked(bool skip) { m_SkipRenderForPureBaked = skip; }
         bool IsSkipRenderForPureBaked() const { return m_SkipRenderForPureBaked; }
+        void SetHasDynamicCasters(bool hasDynamic) { m_HasDynamicCasters = hasDynamic; }
+        bool HasDynamicCasters() const { return m_HasDynamicCasters; }
         void SetMaxVisibleMeshlets(uint32_t maxMeshlets) { m_MaxVisibleMeshlets = maxMeshlets; }
 
         void PrepareShadowViews(
@@ -61,6 +63,7 @@ namespace Renderer
         std::shared_ptr<Program> m_ShadowDepthProgram;
         CommandSignature m_DrawIndirectSig{ 1 };
         bool m_DynamicCastersOnly = true;
+        bool m_HasDynamicCasters = false;
         bool m_SkipRenderForPureBaked = false;
         bool m_ShadowValid = false;
         bool m_Initialized = false;

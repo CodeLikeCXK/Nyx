@@ -213,7 +213,7 @@ namespace Reconstruction
     {
         if (s_Status.spatialFallback && g_ReconstructionOutput.GetResource() != nullptr)
         {
-            SpatialFallback();
+            // Deferred until after PostEffects so tone mapping + bloom run at low render resolution.
             return;
         }
         if (!s_Backend || s_Status.actualMode < Mode::DLAA)
@@ -235,6 +235,17 @@ namespace Reconstruction
             SpatialFallback();
             TemporalEffects::InvalidateHistory(TemporalEffects::ResetReason::RenderInterrupted);
         }
+    }
+
+    bool UsesPostBeforeSpatialUpscale()
+    {
+        return s_Status.spatialFallback && g_ReconstructionOutput.GetResource() != nullptr;
+    }
+
+    void RenderPostSpatialUpscale()
+    {
+        if (UsesPostBeforeSpatialUpscale())
+            SpatialFallback();
     }
 
     void CaptureDiagnostics(float nearClip, float farClip)

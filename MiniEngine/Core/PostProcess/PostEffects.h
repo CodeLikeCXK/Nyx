@@ -48,6 +48,7 @@ namespace PostEffects
 
     // Bloom parameters
     extern BoolVar BloomEnable;
+    extern BoolVar HighQualityBloom;
     extern NumVar BloomThreshold;
     extern NumVar BloomSoftKnee;
     extern NumVar BloomStrength;

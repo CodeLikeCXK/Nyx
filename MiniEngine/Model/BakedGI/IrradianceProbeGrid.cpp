@@ -35,6 +35,15 @@ namespace Renderer
         return true;
     }
 
+    float IrradianceProbeGrid::GetSphereRadius() const
+    {
+        const float minSpacing = std::min({
+            static_cast<float>(m_CellSpacing.GetX()),
+            static_cast<float>(m_CellSpacing.GetY()),
+            static_cast<float>(m_CellSpacing.GetZ()) });
+        return std::clamp(minSpacing * 0.14f, 0.12f, 0.45f);
+    }
+
     void IrradianceProbeGrid::BindShaderResources(ProgramBinder& binder) const
     {
         if (!m_Uploaded)
@@ -56,11 +65,7 @@ namespace Renderer
                 static_cast<float>(m_CellSpacing.GetZ())));
             cb["GridDim"].Set(DirectX::XMUINT3(m_GridDim[0], m_GridDim[1], m_GridDim[2]));
             cb["ProbeCount"].Set(m_ProbeCount);
-            const float minSpacing = std::min({
-                static_cast<float>(m_CellSpacing.GetX()),
-                static_cast<float>(m_CellSpacing.GetY()),
-                static_cast<float>(m_CellSpacing.GetZ()) });
-            cb["SphereRadius"].Set(std::clamp(minSpacing * 0.14f, 0.12f, 0.45f));
+            cb["SphereRadius"].Set(GetSphereRadius());
         }
     }
 

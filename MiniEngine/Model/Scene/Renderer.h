@@ -58,6 +58,10 @@ namespace Renderer
 
     bool IsCullFrozen();
     uint32_t GetViewMode();
+    uint32_t GetViewModeCount();
+    const char* GetViewModeLabel(uint32_t mode);
+    void SetViewMode(uint32_t mode);
+    void CycleViewMode(int delta);
 
     struct ViewConstants
     {

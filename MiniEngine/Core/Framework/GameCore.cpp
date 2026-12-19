@@ -19,6 +19,7 @@
 #include "BufferManager.h"
 #include "CommandContext.h"
 #include "PostEffects.h"
+#include "Reconstruction.h"
 #include "DepthOfField.h"
 #include "MotionBlur.h"
 #include "Display.h"
@@ -100,23 +101,44 @@ namespace GameCore
         game.Update(DeltaTime);
         game.RenderScene();
 
+        if (Reconstruction::UsesPostBeforeSpatialUpscale())
+        {
+            {
+                ScopedTimer _postProf(L"PostEffects (RenderRes)");
+                PostEffects::Render(g_SceneColorBuffer);
+            }
+            {
+                ScopedTimer _upscaleProf(L"SpatialUpscale");
+                Reconstruction::RenderPostSpatialUpscale();
+            }
+        }
+        else
+        {
+            ScopedTimer _postProf(L"PostEffects (FullRes)");
+            PostEffects::Render(game.GetFrameColor());
+        }
         ColorBuffer& frameColor = game.GetFrameColor();
-        PostEffects::Render(frameColor);
 
-        GraphicsContext& UiContext = GraphicsContext::Begin(L"Render UI");
-        UiContext.TransitionResource(g_OverlayBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET, true);
-        UiContext.ClearColor(g_OverlayBuffer);
-        UiContext.SetRenderTarget(g_OverlayBuffer.GetRTV());
-        UiContext.SetViewportAndScissor(0, 0, g_OverlayBuffer.GetWidth(), g_OverlayBuffer.GetHeight());
-        game.RenderUI(UiContext);
-        UiContext.SetRenderTarget(g_OverlayBuffer.GetRTV());
-        UiContext.SetViewportAndScissor(0, 0, g_OverlayBuffer.GetWidth(), g_OverlayBuffer.GetHeight());
-        EngineTuning::Display( UiContext, 10.0f, 40.0f, 1900.0f, 1040.0f );
-        ImGuiManager::Render(UiContext);
+        {
+            ScopedTimer _uiProf(L"Render UI");
+            GraphicsContext& UiContext = GraphicsContext::Begin(L"Render UI");
+            UiContext.TransitionResource(g_OverlayBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET, true);
+            UiContext.ClearColor(g_OverlayBuffer);
+            UiContext.SetRenderTarget(g_OverlayBuffer.GetRTV());
+            UiContext.SetViewportAndScissor(0, 0, g_OverlayBuffer.GetWidth(), g_OverlayBuffer.GetHeight());
+            game.RenderUI(UiContext);
+            UiContext.SetRenderTarget(g_OverlayBuffer.GetRTV());
+            UiContext.SetViewportAndScissor(0, 0, g_OverlayBuffer.GetWidth(), g_OverlayBuffer.GetHeight());
+            EngineTuning::Display( UiContext, 10.0f, 40.0f, 1900.0f, 1040.0f );
+            ImGuiManager::Render(UiContext);
 
-        UiContext.Finish();
+            UiContext.Finish();
+        }
 
-        Display::Present(frameColor);
+        {
+            ScopedTimer _presentProf(L"Display::Present");
+            Display::Present(frameColor);
+        }
 
         return !game.IsDone();
     }

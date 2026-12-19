@@ -67,6 +67,10 @@ namespace Lighting
         const Renderer::RenderView& view,
         const Renderer::FrameConstants& frame);
 
+    void RenderSh9ProbeSpheres(
+        GraphicsContext& gfxContext,
+        const Renderer::RenderView& view);
+
     void RenderLightShadows(
         GraphicsContext& gfxContext,
         const Renderer::FrameConstants& frame);

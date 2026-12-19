@@ -23,7 +23,9 @@
 #include "ImageScaling.h"
 #include "PostEffects.h"
 #include "Reconstruction.h"
+#include "DeviceCaps.h"
 #include "TemporalEffects.h"
+#include "Util/CommandLineArg.h"
 #include <algorithm>
 
 #pragma comment(lib, "dxgi.lib") 
@@ -319,9 +321,14 @@ void Display::ApplyFrameResolution(PixelSize outputSize, PixelSize reconstructio
     g_DisplayWidth = outputSize.width;
     g_DisplayHeight = outputSize.height;
 
-    const PixelSize postSize = reconstruct ? outputSize : renderSize;
+    const bool postAtRenderRes = reconstruct &&
+        (Reconstruction::SelectUpscalerByCaps(GetDeviceCaps()) == Reconstruction::UpscalerBackendKind::Spatial);
+    const PixelSize postSize = (reconstruct && !postAtRenderRes) ? outputSize : renderSize;
+    const DXGI_FORMAT reconFormat = postAtRenderRes ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const bool reconFormatChanged = hadReconstruction &&
+        (g_ReconstructionOutput.GetFormat() != reconFormat);
     const bool postChanged = !g_aBloomUAV1[0].GetResource() || postSize != s_PostEffectsSize;
-    const bool recreateRecon = reconstruct && (outputChanged || !hadReconstruction);
+    const bool recreateRecon = reconstruct && (outputChanged || !hadReconstruction || reconFormatChanged);
     const bool destroyRecon = (!reconstruct && hadReconstruction) || recreateRecon;
 
     // Batch-destroy all resolution-dependent buffers before allocating replacements so
@@ -345,7 +352,7 @@ void Display::ApplyFrameResolution(PixelSize outputSize, PixelSize reconstructio
     if (recreateRecon)
     {
         g_ReconstructionOutput.SetAllowRenderTarget(false);
-        g_ReconstructionOutput.Create(L"Reconstruction Output", outputSize.width, outputSize.height, 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        g_ReconstructionOutput.Create(L"Reconstruction Output", outputSize.width, outputSize.height, 1, reconFormat);
     }
 
     if (postChanged)
@@ -361,6 +368,10 @@ void Display::ApplyFrameResolution(PixelSize outputSize, PixelSize reconstructio
 void Display::Initialize(void)
 {
     ASSERT(s_SwapChain1 == nullptr, "Graphics has already been initialized");
+
+    uint32_t cliVsync = s_EnableVSync ? 1u : 0u;
+    if (CommandLineArgs::GetInteger(L"vsync", cliVsync))
+        s_EnableVSync = (cliVsync != 0u);
 
     Microsoft::WRL::ComPtr<IDXGIFactory4> dxgiFactory;
     ASSERT_SUCCEEDED(CreateDXGIFactory2(0, MY_IID_PPV_ARGS(&dxgiFactory)));

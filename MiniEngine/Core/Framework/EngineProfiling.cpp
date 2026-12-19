@@ -323,6 +323,24 @@ public:
         m_EndTick = 0;
     }
 
+    static void DumpSummaryRecursive(const NestedTimingTree* node, int depth)
+    {
+        for (const auto* child : node->m_Children)
+        {
+            Utility::Printf("  %*s%-30ls CPU(avg/last)=%6.2f/%6.2f ms | GPU(avg/last)=%6.2f/%6.2f ms\n",
+                depth * 2, "", child->m_Name.c_str(),
+                child->m_CpuTime.GetAvg(), child->m_CpuTime.GetLast(),
+                child->m_GpuTime.GetAvg(), child->m_GpuTime.GetLast());
+            if (depth < 3)
+                DumpSummaryRecursive(child, depth + 1);
+        }
+    }
+
+    static void DumpSummary(void)
+    {
+        DumpSummaryRecursive(&sm_RootScope, 0);
+    }
+
     void SumInclusiveTimes(float& cpuTime, float& gpuTime)
     {
         cpuTime = 0.0f;
@@ -440,6 +458,21 @@ namespace EngineProfiling
         return Paused;
     }
 
+    void ToggleProfiler()
+    {
+        DrawProfiler.Bang();
+    }
+
+    float GetTotalGpuTimeMs()
+    {
+        return NestedTimingTree::GetTotalGpuTime();
+    }
+
+    void DumpStatsToStdout()
+    {
+        NestedTimingTree::DumpSummary();
+    }
+
     void RenderImGui()
     {
         ImGuiIO& io = ImGui::GetIO();
@@ -455,9 +488,9 @@ namespace EngineProfiling
         {
             float cpuTime = NestedTimingTree::GetTotalCpuTime();
             float gpuTime = NestedTimingTree::GetTotalGpuTime();
-            float frameDelta = NestedTimingTree::GetFrameDelta();
+            float frameDelta = Graphics::GetFrameTime();
             if (frameDelta <= 1e-6f)
-                frameDelta = Graphics::GetFrameTime();
+                frameDelta = NestedTimingTree::GetFrameDelta();
             float frameRate = (frameDelta > 1e-6f) ? std::min(9999.0f, 1.0f / frameDelta) : 0.0f;
 
             ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);

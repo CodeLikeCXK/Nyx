@@ -18,6 +18,8 @@
 #include "glTF.h"
 #include "Renderer.h"
 #include "VirtualShadowMap.h"
+#include "CsmShadowBackend.h"
+#include "ImGuiManager.h"
 #include "Model.h"
 #include "ModelLoader.h"
 #include "LightingPolicy.h"
@@ -643,6 +645,7 @@ void SceneViewer::Startup( void )
     TemporalEffects::EnableTAA = !isCompatibility;
     XeGTAO::Enable = !isCompatibility;
     PostEffects::BloomEnable = true;
+    PostEffects::HighQualityBloom = !isCompatibility;
     PostEffects::EnableAdaptation = true;
 
     g_SceneViewer = this;
@@ -743,6 +746,30 @@ void SceneViewer::Update( float deltaT )
     else if (GameInput::IsFirstPressed(GameInput::kRShoulder))
         DebugZoom.Increment();
 
+    if (!ImGuiManager::WantsCaptureKeyboard())
+    {
+        if (GameInput::IsFirstPressed(GameInput::kKey_lbracket))
+            Renderer::CycleViewMode(-1);
+        else if (GameInput::IsFirstPressed(GameInput::kKey_rbracket))
+            Renderer::CycleViewMode(+1);
+        else if (GameInput::IsFirstPressed(GameInput::kKey_0))
+            Renderer::SetViewMode(0u);
+        else if (GameInput::IsFirstPressed(GameInput::kKey_f5))
+        {
+            const int32_t curMode = static_cast<int32_t>(g_LightingMode);
+            g_LightingMode = (curMode + 1) % 3;
+            ApplyLightingPolicy();
+        }
+        else if (GameInput::IsFirstPressed(GameInput::kKey_f6))
+        {
+            Lighting::ShowSh9ProbeSpheres.Bang();
+        }
+        else if (GameInput::IsFirstPressed(GameInput::kKey_f7))
+        {
+            EngineProfiling::ToggleProfiler();
+        }
+    }
+
     if (m_LoadPending)
     {
         if (m_LoadDelayFrames > 0)
@@ -833,8 +860,11 @@ void SceneViewer::RenderScene( void )
     Renderer::RenderView mainView;
     mainView.SetCamera(m_Camera);
     mainView.SetViewport(viewport);
-    const PixelSize outputSize = Display::GetFrameResolution().outputSize;
-    mainView.SetLodResolution(outputSize.width, outputSize.height);
+    const FrameResolution& frameRes = Display::GetFrameResolution();
+    const PixelSize lodSize = (Graphics::GetDeviceCaps().Tier == Graphics::FeatureTier::Compatibility)
+        ? frameRes.renderSize
+        : frameRes.outputSize;
+    mainView.SetLodResolution(lodSize.width, lodSize.height);
     mainView.SetMaterialMipBias(Reconstruction::GetMaterialMipBias() + TextureStreaming::GetAdaptiveMipBias());
     mainView.SetScissor(scissor);
     mainView.SetHZBSize(Renderer::GetCurrentHZB());
@@ -999,6 +1029,29 @@ void SceneViewer::RenderScene( void )
             }
             else if (Renderer::IShadowBackend* shadowBackend = Renderer::GetShadowBackend())
             {
+                if (auto* csmBackend = dynamic_cast<Renderer::CsmShadowBackend*>(shadowBackend))
+                {
+                    bool hasDynamic = (Renderer::GetViewMode() == 10u);
+                    if (!hasDynamic)
+                    {
+                        if (m_HasManifest && !m_Manifest.StaticInstanceFlags.empty())
+                        {
+                            for (uint8_t isStatic : m_Manifest.StaticInstanceFlags)
+                            {
+                                if (isStatic == 0u)
+                                {
+                                    hasDynamic = true;
+                                    break;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            hasDynamic = ModelInstanceManager::HasObjectMotion();
+                        }
+                    }
+                    csmBackend->SetHasDynamicCasters(hasDynamic);
+                }
                 Renderer::DirectionalSunParams sunParams;
                 sunParams.Direction = SunDirection;
                 sunParams.Color = ColorTemperatureToLinearRec709(g_SunColorTemperatureK);
@@ -1015,38 +1068,53 @@ void SceneViewer::RenderScene( void )
             TextureStreaming::ResolveSceneFeedbackCapture(gfxContext);
 
             Renderer::DrawSkybox(gfxContext, mainView, frameConstants);
+
+            Lighting::RenderSh9ProbeSpheres(gfxContext, mainView);
         }
     }
 
-    SSAO::LinearizeZ(gfxContext.GetComputeContext(), m_Camera, FrameIndex);
+    const bool needsTemporalOrVelocity =
+        TemporalEffects::EnableTAA ||
+        TemporalEffects::UsesDlss() ||
+        MotionBlur::Enable ||
+        DepthOfField::Enable;
 
-    // Camera velocity covers the whole image; rigid object motion replaces its visible pixels.
-    const Matrix4 reprojection = historyValid
-        ? viewConstants.PrevViewProjMatrix * viewConstants.InverseViewProjMatrix : Matrix4(kIdentity);
-    const Matrix4 skyReprojection = historyValid
-        ? viewConstants.PrevProjMatrix * Matrix4(viewConstants.PrevViewMatrix.Get3x3()) *
-            Matrix4(Transpose(viewConstants.ViewMatrix.Get3x3())) * Invert(viewConstants.ProjMatrix)
-        : Matrix4(kIdentity);
-    EngineProfiling::BeginBlock(L"Reconstruction Motion Vectors", &gfxContext);
-    MotionBlur::GenerateCameraVelocityBuffer(gfxContext, reprojection,
-        m_Camera.GetNearClip(), m_Camera.GetFarClip(), true, jitterDeltaX, jitterDeltaY, &skyReprojection);
-    Renderer::GenerateObjectVelocity(gfxContext, mainView, m_Camera.GetFarClip());
-    EngineProfiling::EndBlock(&gfxContext);
+    if (needsTemporalOrVelocity)
+    {
+        SSAO::LinearizeZ(gfxContext.GetComputeContext(), m_Camera, FrameIndex);
+
+        // Camera velocity covers the whole image; rigid object motion replaces its visible pixels.
+        const Matrix4 reprojection = historyValid
+            ? viewConstants.PrevViewProjMatrix * viewConstants.InverseViewProjMatrix : Matrix4(kIdentity);
+        const Matrix4 skyReprojection = historyValid
+            ? viewConstants.PrevProjMatrix * Matrix4(viewConstants.PrevViewMatrix.Get3x3()) *
+                Matrix4(Transpose(viewConstants.ViewMatrix.Get3x3())) * Invert(viewConstants.ProjMatrix)
+            : Matrix4(kIdentity);
+        EngineProfiling::BeginBlock(L"Reconstruction Motion Vectors", &gfxContext);
+        MotionBlur::GenerateCameraVelocityBuffer(gfxContext, reprojection,
+            m_Camera.GetNearClip(), m_Camera.GetFarClip(), true, jitterDeltaX, jitterDeltaY, &skyReprojection);
+        Renderer::GenerateObjectVelocity(gfxContext, mainView, m_Camera.GetFarClip());
+        EngineProfiling::EndBlock(&gfxContext);
+    }
 
     PostEffects::PrepareExposure(gfxContext);
-    TemporalEffects::ResolveImage(gfxContext);
 
-    // These legacy passes operate before reconstruction and are not yet adapted
-    // for DLSS inputs. Leave user settings intact so native rendering restores them.
-    if (!TemporalEffects::UsesDlss() && !Reconstruction::GetStatus().nativeDebugView)
+    if (needsTemporalOrVelocity)
     {
-        ParticleEffectManager::Render(gfxContext, m_Camera, g_SceneColorBuffer, g_SceneDepthBuffer, g_LinearDepth[FrameIndex]);
+        TemporalEffects::ResolveImage(gfxContext);
 
-        // Until I work out how to couple these two, it's "either-or".
-        if (DepthOfField::Enable)
-            DepthOfField::Render(gfxContext, m_Camera.GetNearClip(), m_Camera.GetFarClip());
-        else
-            MotionBlur::RenderObjectBlur(gfxContext, g_VelocityBuffer);
+        // These legacy passes operate before reconstruction and are not yet adapted
+        // for DLSS inputs. Leave user settings intact so native rendering restores them.
+        if (!TemporalEffects::UsesDlss() && !Reconstruction::GetStatus().nativeDebugView)
+        {
+            ParticleEffectManager::Render(gfxContext, m_Camera, g_SceneColorBuffer, g_SceneDepthBuffer, g_LinearDepth[FrameIndex]);
+
+            // Until I work out how to couple these two, it's "either-or".
+            if (DepthOfField::Enable)
+                DepthOfField::Render(gfxContext, m_Camera.GetNearClip(), m_Camera.GetFarClip());
+            else
+                MotionBlur::RenderObjectBlur(gfxContext, g_VelocityBuffer);
+        }
     }
 
     const uint64_t sceneRenderFence = gfxContext.Finish();
@@ -1081,7 +1149,7 @@ void SceneViewer::RenderScene( void )
         const Graphics::DeviceCaps& caps = Graphics::GetDeviceCaps();
         const FrameResolution& frameRes = Display::GetFrameResolution();
         Utility::Printf(
-            "[SceneViewer Smoke] tier=%s sm=0x%X mode=%s render=%ux%u output=%ux%u frames=%u avgMs=%.2f\n",
+            "[SceneViewer Smoke] tier=%s sm=0x%X mode=%s render=%ux%u output=%ux%u frames=%u avgMs=%.2f gpuAvgMs=%.2f\n",
             Graphics::FeatureTierToString(caps.Tier),
             static_cast<unsigned>(caps.HighestShaderModel),
             Renderer::LightingModeToString(m_LightingPolicy.GetEffectiveMode()),
@@ -1090,7 +1158,9 @@ void SceneViewer::RenderScene( void )
             frameRes.outputSize.width,
             frameRes.outputSize.height,
             m_RenderedFrames,
-            avgMs);
+            avgMs,
+            EngineProfiling::GetTotalGpuTimeMs());
+        EngineProfiling::DumpStatsToStdout();
     }
 }
 
@@ -1444,13 +1514,20 @@ void SceneViewer::RenderUI( GraphicsContext& context )
             const uint32_t probeCount = (m_ProbeVolumeSystem.IsLoaded() && m_ProbeVolumeSystem.GetIrradianceGrid())
                 ? m_ProbeVolumeSystem.GetIrradianceGrid()->GetProbeCount()
                 : 0u;
+            const uint32_t activeViewMode = Renderer::GetViewMode();
+            const char* activeViewLabel = Renderer::GetViewModeLabel(activeViewMode);
             ImGui::Separator();
-            ImGui::TextColored(mutedColor, "GI: %s | VLM: %s | SH9: %u | %ux%u -> %ux%u",
+            ImGui::TextColored(
+                (activeViewMode != 0u) ? warnColor : mutedColor,
+                "GI: %s | View: %s (%u) | VLM: %s | SH9: %u | %ux%u -> %ux%u",
                 Renderer::LightingModeToString(m_LightingPolicy.GetEffectiveMode()),
+                activeViewLabel,
+                activeViewMode,
                 m_VirtualLightmapSystem.IsLoaded() ? "ready" : "none",
                 probeCount,
                 res.renderSize.width, res.renderSize.height,
                 res.outputSize.width, res.outputSize.height);
+            ImGui::TextColored(mutedColor, "Keys: [/] View | 0 Lit | F5 GI | F6 Probes | F7 Prof | Backspace Menu");
             if (!m_LightingPolicy.FallbackReason.empty())
                 ImGui::TextColored(warnColor, "Fallback: %s", m_LightingPolicy.FallbackReason.c_str());
         }

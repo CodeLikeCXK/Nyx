@@ -26,9 +26,12 @@ namespace EngineProfiling
 
     void RenderImGui();
     bool IsPaused();
+    void ToggleProfiler();
+    float GetTotalGpuTimeMs();
+    void DumpStatsToStdout();
 }
 
-#ifdef RELEASE
+#ifdef NYX_DISABLE_PROFILING
 class ScopedTimer
 {
 public:
