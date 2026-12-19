@@ -292,12 +292,13 @@ namespace
 static bool ParallelCompileMeshes(
 	ModelData& modelData,
 	MeshCache& meshCache,
-	const cgltf_data* data,
+	const glTF::GltfAsset& asset,
 	const std::vector<MeshInstanceRequest>& requests,
 	uint16_t defaultMaterialIdx,
 	GlobalStreamingContext& streamCtx
 )
 {
+	const cgltf_data* data = asset.m_Data;
 	// Collect unique mesh tasks
 	std::vector<const cgltf_mesh*> uniqueMeshes;
 	{
@@ -489,7 +490,7 @@ static bool ParallelCompileMeshes(
 		}
 	};
 
-	const int workerCount = GetBuildWorkerCount();
+	const int workerCount = GetBuildWorkerCount(uniqueMeshes.size() > 1000 ? 4 : 0);
 	Utility::Printf("Compiling %zu unique meshes in parallel (%d workers, LPT order)...\n",
 		uniqueMeshes.size(), workerCount);
 
@@ -540,12 +541,21 @@ static bool ParallelCompileMeshes(
 			BoundingSphere sphereAccum(kZero);
 			AxisAlignedBox bboxAccum(kZero);
 
-			// Optimization and bounds calculation
-			for (uint32_t p = 0; p < primitives.size(); ++p)
+			// Optimization and bounds calculation (decode meshopt buffer views on-demand and release immediately after copy)
 			{
-				OptimizeMesh(primitives[p], data, srcMesh->primitives[p], identityXform, defaultMaterialIdx);
-				sphereAccum = sphereAccum.Union(primitives[p].m_BoundsOS);
-				bboxAccum.AddBoundingBox(primitives[p].m_BBoxOS);
+				glTF::GltfAsset::ScopedMeshoptGuard meshGuard(asset);
+				if (!meshGuard.AcquireMesh(srcMesh))
+				{
+					Utility::Printf("Error: Failed to decode EXT_meshopt_compression buffer views for mesh task %zu.\n", taskIndex);
+					hadWriteError.store(true, std::memory_order_relaxed);
+					continue;
+				}
+				for (uint32_t p = 0; p < primitives.size(); ++p)
+				{
+					OptimizeMesh(primitives[p], data, srcMesh->primitives[p], identityXform, defaultMaterialIdx);
+					sphereAccum = sphereAccum.Union(primitives[p].m_BoundsOS);
+					bboxAccum.AddBoundingBox(primitives[p].m_BBoxOS);
+				}
 			}
 			AttachDeterministicLmUvs(primitives);
 			result.meshData.boundsLS = sphereAccum;
@@ -833,7 +843,7 @@ static bool IsInstanceAccessorReadable(const cgltf_accessor& accessor)
         IsAccessorRangeReadable(*sparse.values_buffer_view, sparse.values_byte_offset, sparse.count, elementSize, elementSize);
 }
 
-static bool AppendMeshInstances(const cgltf_node& source, const Matrix4& worldXform,
+static bool AppendMeshInstances(const glTF::GltfAsset& asset, const cgltf_node& source, const Matrix4& worldXform,
     std::vector<GraphNode>& graph, std::vector<MeshInstanceRequest>& requests)
 {
     const auto& instancing = source.mesh_gpu_instancing;
@@ -873,6 +883,10 @@ static bool AppendMeshInstances(const cgltf_node& source, const Matrix4& worldXf
         }
     }
 
+    glTF::GltfAsset::ScopedMeshoptGuard instGuard(asset);
+    if (!instGuard.AcquireNodeInstancing(&source))
+        return false;
+
     if ((translation && !IsInstanceAccessorReadable(*translation)) ||
         (rotation && !IsInstanceAccessorReadable(*rotation)) ||
         (scale && !IsInstanceAccessorReadable(*scale)))
@@ -897,7 +911,7 @@ static bool AppendMeshInstances(const cgltf_node& source, const Matrix4& worldXf
     return true;
 }
 
-static bool WalkGraph(ModelData& modelData, const cgltf_node* curNode, const Matrix4& xform,
+static bool WalkGraph(const glTF::GltfAsset& asset, ModelData& modelData, const cgltf_node* curNode, const Matrix4& xform,
     bool hasSibling, NodeMap& nodeMap, std::vector<MeshInstanceRequest>& meshRequests)
 {
     auto& sceneGraph = modelData.m_SceneGraph;
@@ -931,7 +945,7 @@ static bool WalkGraph(ModelData& modelData, const cgltf_node* curNode, const Mat
     const Matrix4 worldXform = xform * node.xform;
     if (curNode->has_mesh_gpu_instancing)
     {
-        if (!AppendMeshInstances(*curNode, worldXform, sceneGraph, meshRequests))
+        if (!AppendMeshInstances(asset, *curNode, worldXform, sceneGraph, meshRequests))
         {
             Utility::Printf("Invalid or oversized EXT_mesh_gpu_instancing batch on node %s\n", curNode->name ? curNode->name : "(unnamed)");
             return false;
@@ -961,7 +975,7 @@ static bool WalkGraph(ModelData& modelData, const cgltf_node* curNode, const Mat
 	}
 
 	for (size_t i = 0; i < curNode->children_count; ++i) {
-        if (!WalkGraph(modelData, curNode->children[i], worldXform, i + 1 < curNode->children_count, nodeMap, meshRequests))
+        if (!WalkGraph(asset, modelData, curNode->children[i], worldXform, i + 1 < curNode->children_count, nodeMap, meshRequests))
             return false;
 	}
 
@@ -1206,6 +1220,9 @@ void BuildAnimations(ModelData& model, const glTF::GltfAsset& asset, const NodeM
 			curve.keyFrameStride = numComps;
 
 			// Extract timestamps to compute duration
+			glTF::GltfAsset::ScopedMeshoptGuard animGuard(asset);
+			animGuard.AcquireAccessor(sampler.input);
+			animGuard.AcquireAccessor(sampler.output);
 			std::vector<float> times(sampler.input->count);
 			cgltf_accessor_unpack_floats(sampler.input, times.data(), times.size());
 			curve.startTime = times.front();
@@ -1263,6 +1280,8 @@ static bool BuildSkins(ModelData& model, const glTF::GltfAsset& asset, const Nod
 
 		if (skin.inverse_bind_matrices) 
 		{
+			glTF::GltfAsset::ScopedMeshoptGuard skinGuard(asset);
+			skinGuard.AcquireAccessor(skin.inverse_bind_matrices);
 			size_t count = skin.inverse_bind_matrices->count;
 			std::vector<float> buffer(count * 16);
 			cgltf_accessor_unpack_floats(skin.inverse_bind_matrices, buffer.data(), buffer.size());
@@ -1283,6 +1302,14 @@ static bool BuildSkins(ModelData& model, const glTF::GltfAsset& asset, const Nod
     }
 
     return true;
+}
+
+bool Renderer::ExtractGltfTextures(ModelData& model, const glTF::GltfAsset& asset)
+{
+	if (!asset.m_Data)
+		return false;
+	BuildMaterials(model, asset);
+	return true;
 }
 
 bool Renderer::BuildModel(ModelData& model, const glTF::GltfAsset& asset, GlobalStreamingContext& streamCtx, int sceneIdx)
@@ -1314,7 +1341,7 @@ bool Renderer::BuildModel(ModelData& model, const glTF::GltfAsset& asset, Global
 	// Traverse scene root nodes
 	for (size_t i = 0; i < scene->nodes_count; ++i)
 	{
-        if (!WalkGraph(model, scene->nodes[i], Matrix4(kIdentity), i + 1 < scene->nodes_count, nodeMap, meshRequests))
+        if (!WalkGraph(asset, model, scene->nodes[i], Matrix4(kIdentity), i + 1 < scene->nodes_count, nodeMap, meshRequests))
             return false;
 	}
     if (!BuildSkins(model, asset, nodeMap))
@@ -1352,7 +1379,7 @@ bool Renderer::BuildModel(ModelData& model, const glTF::GltfAsset& asset, Global
 	// Compile geometry in parallel (heavy lifting)
 	if (!meshRequests.empty())
 	{
-		if (!ParallelCompileMeshes(model, meshCache, data, meshRequests, defaultMaterialIdx, streamCtx))
+		if (!ParallelCompileMeshes(model, meshCache, asset, meshRequests, defaultMaterialIdx, streamCtx))
 			return false;
 	}
 	Utility::Printf("Total triangles built: %llu\n", model.m_TriangleCount);

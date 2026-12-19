@@ -224,6 +224,7 @@ public:
 
     int RunCookMesh(const BakerCliOptions& opts)
     {
+        std::setvbuf(stdout, nullptr, _IONBF, 0);
         if (opts.InputPath.empty())
         {
             std::fwprintf(stderr, L"Error: cook-mesh requires --input <scene.gltf>\n");
@@ -283,6 +284,7 @@ public:
 
     int RunCookVt(const BakerCliOptions& opts)
     {
+        std::setvbuf(stdout, nullptr, _IONBF, 0);
         if (opts.InputPath.empty())
         {
             std::fwprintf(stderr, L"Error: cook-vt requires --input <scene.gltf>\n");
@@ -304,7 +306,7 @@ public:
             static_cast<int>(texPolicy.Quality),
             texPolicy.GpuTileChunkDim,
             opts.InputPath.c_str());
-        glTF::GltfAsset asset(opts.InputPath);
+        glTF::GltfAsset asset(opts.InputPath, false);
         if (!asset.IsValid())
         {
             std::fwprintf(stderr, L"Error: Failed to parse glTF asset: %ls\n", opts.InputPath.c_str());
@@ -312,8 +314,7 @@ public:
         }
 
         Renderer::ModelData modelData;
-        Renderer::GlobalStreamingContext streamCtx;
-        if (!Renderer::BuildModel(modelData, asset, streamCtx))
+        if (!Renderer::ExtractGltfTextures(modelData, asset))
         {
             std::fwprintf(stderr, L"Error: Failed to extract scene textures from: %ls\n", opts.InputPath.c_str());
             return 1;
@@ -865,8 +866,22 @@ int wmain(int argc, wchar_t** argv)
         return (argc < 2) ? 2 : 0;
     }
 
-    NyxBakerCLI cli;
-    const int exitCode = cli.Run(opts);
+    int exitCode = 1;
+    try
+    {
+        NyxBakerCLI cli;
+        exitCode = cli.Run(opts);
+    }
+    catch (const std::exception& ex)
+    {
+        std::fwprintf(stderr, L"Fatal exception: %hs\n", ex.what());
+        exitCode = 1;
+    }
+    catch (...)
+    {
+        std::fwprintf(stderr, L"Fatal unknown exception.\n");
+        exitCode = 1;
+    }
     if (SUCCEEDED(hrCom))
         CoUninitialize();
     return exitCode;

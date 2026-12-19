@@ -63,3 +63,4 @@ _nvsngeocache/
 *.ngfx-capture
 *.ngfx-gputrace
 *.perfetto-trace
+Scripts/Process-Zorah.ps1

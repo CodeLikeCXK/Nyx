@@ -173,6 +173,7 @@ namespace Renderer
         GlobalStreamingContext& streamCtx
     );
 
+    bool ExtractGltfTextures( ModelData& model, const glTF::GltfAsset& asset );
     bool BuildModel( ModelData& model, const glTF::GltfAsset& asset, GlobalStreamingContext& streamCtx, int sceneIdx = -1 );
     bool SaveModel( const std::wstring& filePath, const ModelData& model, GlobalStreamingContext& streamCtx);
 

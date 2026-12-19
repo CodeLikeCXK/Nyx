@@ -391,7 +391,11 @@ namespace Renderer
             cached.Prims.resize(ref.Mesh->primitives_count);
             std::vector<MeshPrimitiveLmInput> lmInputs(ref.Mesh->primitives_count);
 
-            for (size_t pi = 0; pi < ref.Mesh->primitives_count; ++pi)
+            {
+                glTF::GltfAsset::ScopedMeshoptGuard meshGuard(asset);
+                if (!meshGuard.AcquireMesh(ref.Mesh))
+                    continue;
+                for (size_t pi = 0; pi < ref.Mesh->primitives_count; ++pi)
             {
                 const cgltf_primitive& prim = ref.Mesh->primitives[pi];
                 CachedMeshLm::PrimData& pd = cached.Prims[pi];
@@ -440,8 +444,9 @@ namespace Renderer
                     pd.Indices[ii] = (vIdx < posAcc->count) ? static_cast<uint32_t>(vIdx) : 0u;
                 }
 
-                lmInputs[pi].PositionsXYZ = pd.PositionsXYZ;
-                lmInputs[pi].Indices = pd.Indices;
+                    lmInputs[pi].PositionsXYZ = pd.PositionsXYZ;
+                    lmInputs[pi].Indices = pd.Indices;
+                }
             }
 
             std::vector<MeshPrimitiveLmOutput> lmOutputs;

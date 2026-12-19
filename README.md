@@ -200,3 +200,183 @@ Place external scenes under `MiniEngine\SceneViewer\Assets\` (`SceneViewer` auto
 ## License
 
 Nyx source code is licensed under the **MIT License** ([LICENSE](LICENSE)). Third-party components retain their original licenses ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Scene assets may carry separate licenses and redistribution terms.
+
+---
+
+## Toaster Mode (SM 6.2 Compatibility & Windows ARM64)
+
+In addition to the flagship SM 6.6 desktop pipeline above, Nyx includes a capability-tiered **Toaster Mode** designed for low-power GPUs and **Windows ARM64** devices (UMA / TBDR architectures such as Qualcomm Adreno 8cx Gen 3). At startup, `DeviceCaps::ProbeDeviceCaps` selects one of three `FeatureTier` profiles automatically:
+
+- **`Full` (SM 6.6)**: Mesh Shaders, 64-bit atomics, hardware Tiled Resources & Sampler Feedback, VSM, runtime Slang + DXC, and DLSS/DLAA.
+- **`Compatibility` (SM 6.2 — Toaster Runtime)**: Precompiled DXIL shader archive, unbounded descriptor tables, BFS compute culling, vertex-pulling 32-bit VisBuffer with hardware depth, CSM dynamic-only shadows, software-paged Virtual Lightmaps (VLM), SH9 irradiance probe grid, and spatial upscaling.
+- **`Baker` (Headless Offline)**: Windowless D3D12 compute/device initialization for `NyxBakerCLI` offline lighting, probe, and texture baking.
+
+### Full (SM 6.6) vs. Toaster (SM 6.2)
+
+| Subsystem | Full (`SM 6.6`) | Toaster / Compatibility (`SM 6.2`) |
+| --- | --- | --- |
+| **Shader Backend** | Runtime Slang + DXC | Precompiled DXIL archive (`Shaders_sm62.nyxshdr`, 17 permutations) |
+| **Geometry Culling** | Persistent-thread DAG cull (`TaskQueue`) | `BfsIndirectDagCuller` with in-place Opaque / Alpha-Test partition |
+| **VisBuffer & Depth** | Mesh Shader + 64-bit atomic VisBuffer + `ExportDepth` | `VertexPullingVisRasterizer` (`R32_UINT` + hardware depth; zero-discard Opaque Early-Z/LRZ + Alpha-Test/Two-Sided pass) |
+| **Shadows** | 16-level Virtual Shadow Maps (VSM) | `CsmShadowBackend` (2×1024 dynamic-caster CSM; skipped on static `Hybrid`/`Baked` scenes) |
+| **Global Illumination** | Real-time IBL + XeGTAO | Three-mode `LightingPolicy`: **`Baked`** / **`Hybrid`** / **`DynamicFallback`** validated by `SceneManifest` hashes & sun params |
+| **Baked VLM & Probes** | — | Lockstep BC6H/BC7 `.vlm.nyxvt` via `ToasterSoftwareVtSystem` (16×8 = 128-slot / 16 MiB pool, 4-frame LRU guard, trilinear mip blend) + scene-conforming SH9 probe grid & instanced `ProbeSphereDebug` |
+| **Post & Upscaling** | Full-res post + DLSS / DLAA / TAA | Low-res pre-upscale `PostEffects` (5-octave bloom disabled) + `SpatialUpscalerBackend` (`R11G11B10_FLOAT`) |
+| **Profiling** | `GpuTimeManager` | Non-blocking 6-slot timestamp ring buffer (`Release` GPU timing enabled) |
+
+### Toaster Runtime Pipeline
+
+```mermaid
+flowchart LR
+    BFS["BFS DAG Cull (SM 6.2)<br/>In-Place Opaque / Alpha Split"] --> VBUF["VertexPulling VisBuffer<br/>R32_UINT + HW Depth"]
+    VBUF --> RES["ResolveVBufferToGBuffer<br/>96 bpp G-Buffer + LM UV"]
+    RES --> CSM["CsmShadowBackend<br/>Dynamic Casters Only"]
+    RES --> LIGHT["DeferredLighting<br/>Baked / Hybrid / Fallback"]
+    CSM --> LIGHT
+    VLM["VLM SW VT (.vlm.nyxvt)<br/>128-Slot Pool + Trilinear"] -.-> LIGHT
+    SH9["SH9 Probe Grid (.probes.bin)<br/>Dynamic Object GI"] -.-> LIGHT
+    LIGHT --> SKY["Skybox + SH9 Probe Spheres"]
+    SKY --> POST["PostEffects (RenderRes)<br/>Tone Map + Fast Bloom"]
+    POST --> UP["SpatialUpscalerBackend<br/>R11G11B10_FLOAT -> Output"]
+```
+
+---
+
+## NyxBakerCLI (Headless Asset Cooking & Offline Baking)
+
+`NyxBakerCLI` is the headless CLI tool for asset preprocessing, shader precompilation, and offline GI baking. It runs without a window, swap chain, or ImGui stack.
+
+### Commands
+
+| Command | Mode | Purpose & Outputs |
+| --- | --- | --- |
+| `cook-mesh` | CPU-only (no D3D12 device) | Builds meshlet/LOD DAG with LZ4-compressed 256 KiB pages → `<scene>.mini` |
+| `cook-vt` | CPU / headless D3D12 | Extracts scene textures (metadata-only, skips mesh build) and encodes chunked BC6H/BC7 tiles → `<scene>.nyxvt` |
+| `cook-shaders` | Headless D3D12 (x64 Slang) | Compiles & exports all 17 SM 6.2 DXIL shader permutations → `Shaders_sm62.nyxshdr` |
+| `bake-lighting` | Headless D3D12 / CPU fallback | Builds proxy 4-wide SAH BVH, traces multi-bounce VLM irradiance + soft sun visibility, denoises/dilates, prunes flat tiles, and writes `<scene>.vlm.nyxvt`, `<scene>.vlm.lut.bin`, and `<scene>.manifest.json` |
+| `bake-probes` | Headless D3D12 / CPU fallback | Concentrates SH9 grid over walkable height band with 14-ray relocation/ground-snap/wall-clearance, traces sun shadow rays, writes `<scene>.probes.bin`, and updates `probeArchiveHash` in `<scene>.manifest.json` |
+
+### Key Low-Memory & Reliability Features
+
+- **On-Demand `EXT_meshopt_compression` Decoding**: `glTF::GltfAsset::ScopedMeshoptGuard` decodes compressed mesh buffer views per-mesh with thread-safe reference counting and releases heap memory immediately after copy, allowing 30+ GiB compressed scenes (such as Zorah) to cook on 16 GB RAM hosts (`ParallelCompileMeshes` caps worker count to `4` for scenes with `> 1,000` unique meshes).
+- **Fast Metadata-Only `cook-vt`**: Loads glTF JSON with `loadBuffers = false` via `Renderer::ExtractGltfTextures`, avoiding mapping/building multi-gigabyte mesh buffers during texture cooking.
+- **Chunked GPU Compression & CPU Fallback**: `--gpu-chunk <128..1024>` splits large textures into TDR-safe tiles for GPU BC6H/BC7 encoding, with automatic fallback to multi-threaded DirectXTex CPU encoding (`--encoder cpu`).
+- **Live Unbuffered Logging & Progress**: Unbuffered stdout, TTY/log dual-mode `ProgressReporter`, and top-level exception diagnostics.
+
+### CLI Option Reference
+
+```text
+NyxBakerCLI cook-mesh       --input <scene.gltf> [--output <scene.mini>] [--force]
+NyxBakerCLI cook-vt         --input <scene.gltf> [--output <scene.nyxvt>] [--force]
+                            [--encoder <auto|gpu|cpu>] [--bc-quality <fast|default|high>] [--gpu-chunk <N>]
+NyxBakerCLI cook-shaders    [--output <Shaders_sm62.nyxshdr>] [--warp]
+NyxBakerCLI bake-lighting   --input <scene.gltf> [--output <scene.vlm.nyxvt>] [--probe-only] [--warp] [--verify-runtime]
+                            [--atlas-res <N>] [--spp <N>] [--bounces <N>] [--max-proxy-tris <N>]
+                            [--bc-quality <fast|default|high>] [--sun-azimuth <deg>] [--sun-elevation <deg>] [--sun-diameter <deg>]
+NyxBakerCLI bake-probes     --input <scene.gltf> [--output <scene.probes.bin>] [--probe-only] [--warp] [--verify-runtime]
+                            [--atlas-res <N>] [--probe-grid <N>] [--spp <N>] [--max-proxy-tris <N>]
+                            [--sun-azimuth <deg>] [--sun-elevation <deg>]
+```
+
+---
+
+## Low-Spec / Windows ARM64 Workflow
+
+### 1. Build Binaries & Cook the SM 6.2 Shader Archive
+
+`cook-shaders` requires the x64 `NyxBakerCLI` (runtime Slang is enabled only on x64). Run the steps sequentially from PowerShell (avoid passing `/p:PreferredToolArchitecture=arm64` to prevent `mspdb140.dll` version mismatches):
+
+```powershell
+# 1) Build x64 NyxBakerCLI (Release | Windows) for Slang shader cooking
+& "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\arm64\MSBuild.exe" `
+  .\MiniEngine\BakerCLI\NyxBakerCLI.vcxproj /p:Configuration=Release /p:Platform=x64 /p:BuildProjectReferences=false /m:1 /nr:false
+
+# 2) Compile SM 6.2 shader archive (17 permutations) and copy to both ARM64 output dirs
+.\MiniEngine\Build\x64\Release\Output\NyxBakerCLI\NyxBakerCLI.exe cook-shaders `
+  --output .\MiniEngine\Build\ARM64\Release\Output\SceneViewer\Shaders_sm62.nyxshdr --warp
+Copy-Item .\MiniEngine\Build\ARM64\Release\Output\SceneViewer\Shaders_sm62.nyxshdr `
+  .\MiniEngine\Build\ARM64\Release\Output\NyxBakerCLI\Shaders_sm62.nyxshdr -Force
+
+# 3) Build ARM64 Release targets (Core, Model, SceneViewer, NyxBakerCLI)
+& "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\arm64\MSBuild.exe" `
+  .\Nyx.sln /t:Core,Model,SceneViewer,NyxBakerCLI /p:Configuration=Release /p:Platform=ARM64 /m:1 /nr:false
+```
+
+### 2. Cook & Bake a Scene (Bistro Example)
+
+Run stages in order so `manifest.json` keeps `miniAssetHash`, `vlmArchiveHash`, and `probeArchiveHash` synchronized:
+
+```powershell
+$Bistro = ".\MiniEngine\SceneViewer\Assets\bistro-metalrough\bistro_metalrough.gltf"
+$Baker  = ".\MiniEngine\Build\ARM64\Release\Output\NyxBakerCLI\NyxBakerCLI.exe"
+
+& $Baker cook-mesh     --input $Bistro
+& $Baker cook-vt       --input $Bistro --encoder auto --bc-quality fast --gpu-chunk 512
+& $Baker bake-lighting --input $Bistro --atlas-res 2048 --spp 16 --bounces 2 --verify-runtime
+& $Baker bake-probes   --input $Bistro --atlas-res 2048 --probe-grid 16 --spp 32 --verify-runtime
+```
+
+### 3. Automated Zorah Pipeline (`Scripts/Process-Zorah.ps1`)
+
+For large `EXT_meshopt_compression` scenes like NVIDIA Zorah (4,069 meshes / 4,418 textures), use the resumable PowerShell pipeline script [Scripts/Process-Zorah.ps1](Scripts/Process-Zorah.ps1):
+
+```powershell
+# Preview all commands, paths, and disk checks without running
+.\Scripts\Process-Zorah.ps1 -DryRun -RunViewer
+
+# Full resumable run (skips stages whose outputs already exist; logs to Zorah directory)
+.\Scripts\Process-Zorah.ps1
+
+# Re-bake lighting & probes only, then launch at ~960x540 -> 2560x1600 (Hybrid, VSync off)
+.\Scripts\Process-Zorah.ps1 -SkipMesh -SkipVt -Force -RunViewer -LightingMode Hybrid -RenderScale 0.375 -Vsync 0
+
+# Force CPU BC6H/BC7 texture encoding if needed
+.\Scripts\Process-Zorah.ps1 -Encoder cpu
+```
+
+### 4. Launch `SceneViewer` in Toaster Mode
+
+```powershell
+# Hybrid (static baked VLM + dynamic CSM if dynamic casters exist), VSync off
+.\MiniEngine\Build\ARM64\Release\Output\SceneViewer\SceneViewer.exe `
+  -model .\MiniEngine\SceneViewer\Assets\bistro-metalrough\bistro_metalrough.gltf `
+  -instances 1 -prebuiltOnly 1 -lightingMode Hybrid -vsync 0
+
+# Lower internal render scale (~896x560 -> 2560x1600) or 60-frame profiling smoke run
+.\MiniEngine\Build\ARM64\Release\Output\SceneViewer\SceneViewer.exe `
+  -model .\MiniEngine\SceneViewer\Assets\bistro-metalrough\bistro_metalrough.gltf `
+  -instances 1 -prebuiltOnly 1 -lightingMode Hybrid -renderScale 0.35 -vsync 0 -smokeFrames 60
+
+# Pure static Baked mode
+.\MiniEngine\Build\ARM64\Release\Output\SceneViewer\SceneViewer.exe `
+  -model .\MiniEngine\SceneViewer\Assets\bistro-metalrough\bistro_metalrough.gltf `
+  -instances 1 -prebuiltOnly 1 -lightingMode Baked -vsync 1
+```
+
+**Toaster CLI Flags & Resolution Controls**
+- `-prebuiltOnly 1`: Require pre-cooked `.mini` / `.nyxvt` / baked GI archives (no runtime glTF cooking).
+- `-lightingMode <Baked|Hybrid|DynamicFallback>`: Request GI mode (auto-falls back to `DynamicFallback` if `manifest.json` is missing, asset hash diverges, or sun direction changes).
+- `-renderScale <0.25..1.0>`: Internal render resolution multiplier for `SpatialUpscalerBackend` (default `0.45`; clamped to `720p` height when `<= 0.50`). Also adjustable live via `Backspace` → `Graphics / Toaster Render Scale`.
+- `-vsync <0|1>`: Toggle SwapChain VSync at startup.
+- `-smokeFrames <N>`: Run `N` frames, print summary + depth-3 CPU/GPU profiler tree, and exit.
+- **Window / Output Resolution**: Press `Backspace` → `Graphics / Display / Display Resolution` (`1280x720` .. `3840x2160` / `Monitor Native`), or resize the window edge directly.
+
+### 5. Runtime Debug Hotkeys
+
+| Key | Action |
+| --- | --- |
+| `[` / `]` | Cycle `ViewMode` (`Lit`, `MeshletLOD`, `MeshletID`, `Triangle`, `MeshID`, `InstanceID`, `MaterialID`, `CSMShadow`, `VLM_Irradiance`, `VLM_StaticSunVis`, `SH9_Probes`, `VLM_PageTable`) |
+| `0` | Reset view to `Lit (0)` |
+| `F5` | Cycle `LightingMode` (`Baked` / `Hybrid` / `DynamicFallback`) |
+| `F6` | Toggle instanced SH9 probe sphere visualization |
+| `F7` | Toggle Profiler panel (CPU/GPU ms per pass) |
+| `Backspace` | Toggle Engine Tuning menu (display resolution, render scale, lighting vars) |
+
+*(Note: lighting/GI debug views `10..14` remain at internal render resolution instead of reallocating native-resolution targets.)*
+
+### Related Toaster Documentation
+
+- [docs/NyxToasterArchitectureAndWorkflow.md](docs/NyxToasterArchitectureAndWorkflow.md) — Detailed UML diagrams, architecture decisions, and end-to-end workflow
+- [docs/ToasterArchitectureUML.md](docs/ToasterArchitectureUML.md) — Target Toaster architecture UML specification
+- [docs/UmlCodeAuditReport.md](docs/UmlCodeAuditReport.md) — Automated bidirectional UML ↔ code invariant audit (`python Scripts/uml_sync.py verify --phase P2`)
+- [Scripts/Process-Zorah.ps1](Scripts/Process-Zorah.ps1) — Automated Zorah cooking/baking/launch script
