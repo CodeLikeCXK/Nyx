@@ -316,25 +316,7 @@ $Baker  = ".\MiniEngine\Build\ARM64\Release\Output\NyxBakerCLI\NyxBakerCLI.exe"
 & $Baker bake-probes   --input $Bistro --atlas-res 2048 --probe-grid 16 --spp 32 --verify-runtime
 ```
 
-### 3. Automated Zorah Pipeline (`Scripts/Process-Zorah.ps1`)
-
-For large `EXT_meshopt_compression` scenes like NVIDIA Zorah (4,069 meshes / 4,418 textures), use the resumable PowerShell pipeline script [Scripts/Process-Zorah.ps1](Scripts/Process-Zorah.ps1):
-
-```powershell
-# Preview all commands, paths, and disk checks without running
-.\Scripts\Process-Zorah.ps1 -DryRun -RunViewer
-
-# Full resumable run (skips stages whose outputs already exist; logs to Zorah directory)
-.\Scripts\Process-Zorah.ps1
-
-# Re-bake lighting & probes only, then launch at ~960x540 -> 2560x1600 (Hybrid, VSync off)
-.\Scripts\Process-Zorah.ps1 -SkipMesh -SkipVt -Force -RunViewer -LightingMode Hybrid -RenderScale 0.375 -Vsync 0
-
-# Force CPU BC6H/BC7 texture encoding if needed
-.\Scripts\Process-Zorah.ps1 -Encoder cpu
-```
-
-### 4. Launch `SceneViewer` in Toaster Mode
+### 3. Launch `SceneViewer` in Toaster Mode
 
 ```powershell
 # Hybrid (static baked VLM + dynamic CSM if dynamic casters exist), VSync off
