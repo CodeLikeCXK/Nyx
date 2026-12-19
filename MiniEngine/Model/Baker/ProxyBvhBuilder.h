@@ -94,12 +94,20 @@ namespace Renderer
             const glTF::GltfAsset& asset,
             ProxySceneGeometry& outScene,
             uint32_t maxProxyTriangles = 250000u,
-            uint32_t lmAtlasResolution = 512u) const;
+            uint32_t lmAtlasResolution = 512u,
+            bool buildRasterTriangles = true) const;
 
         bool ExtractProxyLodFromMini(
             const std::wstring& miniPath,
             float targetErr,
             ProxySceneGeometry& outScene) const;
+
+        bool ExtractProxyLodFromMini(
+            const std::wstring& miniPath,
+            ProxySceneGeometry& outScene,
+            uint32_t maxProxyTriangles = 400000u,
+            uint32_t lmAtlasResolution = 2048u,
+            bool buildRasterTriangles = true) const;
 
         bool Build4WideSahBlas(
             const std::vector<Bvh4Triangle>& triangles,

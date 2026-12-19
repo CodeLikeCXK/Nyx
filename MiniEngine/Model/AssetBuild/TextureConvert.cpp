@@ -1676,9 +1676,24 @@ bool EncodeVlmTilesBc6hBc7(
     }
     else
     {
-        hr0 = CompressTexture(mips0, DXGI_FORMAT_BC6H_UF16, bc0, "VLM_Layer0_BC6H", &progress);
+        auto reportLayer0 = [&progress](uint32_t tileDone, uint32_t tileTotal)
+        {
+            const double frac = (tileTotal > 0u) ? (static_cast<double>(tileDone) / static_cast<double>(tileTotal)) : 1.0;
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "Encoding Layer 0 BC6H (tile %u/%u)", tileDone, tileTotal);
+            progress.Update(1.0 + 1.5 * frac, detail, tileDone == tileTotal);
+        };
+        auto reportLayer1 = [&progress](uint32_t tileDone, uint32_t tileTotal)
+        {
+            const double frac = (tileTotal > 0u) ? (static_cast<double>(tileDone) / static_cast<double>(tileTotal)) : 1.0;
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "Encoding Layer 1 BC7 (tile %u/%u)", tileDone, tileTotal);
+            progress.Update(2.5 + 1.5 * frac, detail, tileDone == tileTotal);
+        };
+
+        hr0 = CompressTexture(mips0, DXGI_FORMAT_BC6H_UF16, bc0, "VLM_Layer0_BC6H", &progress, nullptr, reportLayer0);
         progress.Update(2.5, "Encoding Layer 1 BC7 Gradient+SunVis", true);
-        hr1 = CompressTexture(mips1, DXGI_FORMAT_BC7_UNORM, bc1, "VLM_Layer1_BC7", &progress);
+        hr1 = CompressTexture(mips1, DXGI_FORMAT_BC7_UNORM, bc1, "VLM_Layer1_BC7", &progress, nullptr, reportLayer1);
     }
 
     if (FAILED(hr0) || FAILED(hr1))

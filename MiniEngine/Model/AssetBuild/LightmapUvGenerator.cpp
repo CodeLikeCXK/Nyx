@@ -714,25 +714,23 @@ bool LightmapUvGenerator::PackInstanceRectsToAtlas(
 
     const uint32_t gutter = std::max(4u, AlignUp4(gutterPx));
     const uint32_t usable = (atlasRes > gutter * 2u) ? (atlasRes - gutter * 2u) : atlasRes;
-    const double usableArea = 0.72 * static_cast<double>(usable) * static_cast<double>(usable);
-    double texelsPerMeter = (sumArea > 1e-6) ? std::sqrt(usableArea / sumArea) : 8.0;
     (void)sumSqrtArea;
 
     struct PlacedRect { uint32_t NodeIdx; uint32_t X; uint32_t Y; uint32_t Size; };
-    std::vector<PlacedRect> placed(activeNodes.size());
 
-    for (int attempt = 0; attempt < 32; ++attempt)
+    auto tryPack = [&](double tpm, std::vector<PlacedRect>& outPlaced) -> bool
     {
+        outPlaced.resize(activeNodes.size());
         uint32_t cursorX = gutter;
         uint32_t cursorY = gutter;
         uint32_t shelfH = 0u;
-        bool fits = true;
 
         for (size_t i = 0; i < activeNodes.size(); ++i)
         {
             const uint32_t nodeIdx = activeNodes[i];
             const double sideMeters = std::sqrt(static_cast<double>(nodeWorldAreas[nodeIdx]));
-            uint32_t px = AlignUp4(std::max(8u, static_cast<uint32_t>(std::ceil(sideMeters * texelsPerMeter))));
+            const uint32_t rawPx = (tpm > 0.0) ? static_cast<uint32_t>(std::ceil(sideMeters * tpm)) : 4u;
+            uint32_t px = AlignUp4(std::max(4u, rawPx));
             px = std::min(px, usable);
 
             if (cursorX + px + gutter > atlasRes)
@@ -742,35 +740,93 @@ bool LightmapUvGenerator::PackInstanceRectsToAtlas(
                 shelfH = 0u;
             }
             if (cursorY + px + gutter > atlasRes)
-            {
-                fits = false;
-                break;
-            }
+                return false;
 
-            placed[i] = { nodeIdx, cursorX, cursorY, px };
+            outPlaced[i] = { nodeIdx, cursorX, cursorY, px };
             cursorX = AlignUp4(cursorX + px + gutter);
             shelfH = std::max(shelfH, px);
         }
+        return true;
+    };
 
-        if (fits)
+    std::vector<PlacedRect> bestPlaced;
+    std::vector<PlacedRect> curPlaced;
+    const double maxUsableD = static_cast<double>(usable);
+    double high = std::max(8.0, std::sqrt((maxUsableD * maxUsableD) / std::max(sumArea, 1e-6)) * 1.35);
+    double low = 0.0;
+
+    if (tryPack(high, bestPlaced))
+    {
+        low = high;
+        for (int i = 0; i < 4 && high < maxUsableD; ++i)
         {
-            const float invAtlas = 1.0f / static_cast<float>(atlasRes);
-            for (const PlacedRect& r : placed)
+            const double nextHigh = std::min(maxUsableD, high * 2.0);
+            if (tryPack(nextHigh, curPlaced))
             {
-                VlmInstanceTransform& xf = outTransforms[r.NodeIdx];
-                const float inset = 1.0f;
-                const float span = std::max(1.0f, static_cast<float>(r.Size) - 2.0f * inset);
-                xf.ScaleU = span * invAtlas;
-                xf.ScaleV = span * invAtlas;
-                xf.OffsetU = (static_cast<float>(r.X) + inset) * invAtlas;
-                xf.OffsetV = (static_cast<float>(r.Y) + inset) * invAtlas;
+                bestPlaced.swap(curPlaced);
+                low = nextHigh;
+                high = nextHigh;
             }
-            return true;
+            else
+            {
+                high = nextHigh;
+                break;
+            }
         }
-        texelsPerMeter *= 0.80;
+    }
+    else
+    {
+        double probe = high * 0.5;
+        bool found = false;
+        for (int i = 0; i < 32; ++i)
+        {
+            if (tryPack(probe, curPlaced))
+            {
+                bestPlaced.swap(curPlaced);
+                low = probe;
+                found = true;
+                break;
+            }
+            high = probe;
+            probe *= 0.5;
+        }
+        if (!found)
+        {
+            if (!tryPack(0.0, bestPlaced))
+                return false;
+            low = 0.0;
+        }
     }
 
-    return false;
+    if (high > low)
+    {
+        for (int iter = 0; iter < 16; ++iter)
+        {
+            const double mid = 0.5 * (low + high);
+            if (tryPack(mid, curPlaced))
+            {
+                bestPlaced.swap(curPlaced);
+                low = mid;
+            }
+            else
+            {
+                high = mid;
+            }
+        }
+    }
+
+    const float invAtlas = 1.0f / static_cast<float>(atlasRes);
+    for (const PlacedRect& r : bestPlaced)
+    {
+        VlmInstanceTransform& xf = outTransforms[r.NodeIdx];
+        const float inset = 0.5f;
+        const float span = std::max(1.0f, static_cast<float>(r.Size) - 2.0f * inset);
+        xf.ScaleU = span * invAtlas;
+        xf.ScaleV = span * invAtlas;
+        xf.OffsetU = (static_cast<float>(r.X) + inset) * invAtlas;
+        xf.OffsetV = (static_cast<float>(r.Y) + inset) * invAtlas;
+    }
+    return true;
 }
 
 bool LightmapUvGenerator::WriteLmMetaAndManifest(

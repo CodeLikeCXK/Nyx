@@ -226,6 +226,8 @@ namespace Renderer
         // Rasterize ALL scene triangles (hole-free) into texel sample sites in LM UV space.
         std::vector<float> texelPos(pixelCount * 3u, 0.0f);
         std::vector<float> texelNormal(pixelCount * 3u, 0.0f);
+        std::vector<uint32_t> texelTriIdx(pixelCount, UINT32_MAX);
+        m_TexelNormalSNorm8.assign(pixelCount * 3u, 0);
 
         const size_t rasterCount = scene.RasterTriangles.empty() ? scene.Triangles.size() : scene.RasterTriangles.size();
         for (size_t ti = 0; ti < rasterCount; ++ti)
@@ -272,10 +274,12 @@ namespace Renderer
                         continue;
 
                     m_OccupiedMask[pIdx] = 1u;
+                    texelTriIdx[pIdx] = static_cast<uint32_t>(ti);
                     for (int a = 0; a < 3; ++a)
                     {
                         texelPos[pIdx * 3u + a] = w0 * v0[a] + w1 * v1[a] + w2 * v2[a];
                         texelNormal[pIdx * 3u + a] = nrm[a];
+                        m_TexelNormalSNorm8[pIdx * 3u + a] = static_cast<int8_t>(std::clamp(std::lround(nrm[a] * 127.0f), -127l, 127l));
                     }
                 }
             }
@@ -301,7 +305,8 @@ namespace Renderer
         const float maxRayLen = std::max(50.0f, std::sqrt(dx * dx + dy * dy + dz * dz) * 1.5f);
 
         const uint32_t spp = std::max(1u, cfg.SamplesPerTexel);
-        const uint32_t sunSamples = std::max(1u, std::min(4u, spp));
+        const uint32_t sunGridN = (spp >= 16u) ? 4u : ((spp >= 9u) ? 3u : ((spp >= 4u) ? 2u : 1u));
+        const uint32_t sunSamples = sunGridN * sunGridN;
         const uint32_t giSamples = std::max(1u, spp);
         const float sunConeSin = std::sin(std::max(0.05f, cfg.SunAngularDiameterDeg) * (kPi / 180.0f) * 0.5f);
 
@@ -329,19 +334,72 @@ namespace Renderer
         {
             const size_t chunkCount = std::min(texelsPerChunk, activePixels.size() - base);
 
-            // Pass A: Soft sun visibility (angular diameter cone jittered)
+            // Pass A: Stratified sub-texel supersampled soft sun visibility (eliminates hard shadow staircasing)
             rayBatch.resize(chunkCount * sunSamples);
+            const bool useRasterTris = !scene.RasterTriangles.empty();
             for (size_t localIdx = 0; localIdx < chunkCount; ++localIdx)
             {
                 const uint32_t pIdx = activePixels[base + localIdx];
                 const float* p = &texelPos[static_cast<size_t>(pIdx) * 3u];
                 const float* n = &texelNormal[static_cast<size_t>(pIdx) * 3u];
+                const uint32_t px = pIdx % m_AtlasRes;
+                const uint32_t py = pIdx / m_AtlasRes;
+                const uint32_t ti = texelTriIdx[pIdx];
+
+                const float* v0 = nullptr;
+                const float* v1 = nullptr;
+                const float* v2 = nullptr;
+                float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f, x2 = 0.0f, y2 = 0.0f, invTriArea = 0.0f;
+                bool hasTri = (ti != UINT32_MAX && ti < rasterCount);
+                if (hasTri)
+                {
+                    v0 = useRasterTris ? scene.RasterTriangles[ti].V0 : scene.Triangles[ti].V0;
+                    v1 = useRasterTris ? scene.RasterTriangles[ti].V1 : scene.Triangles[ti].V1;
+                    v2 = useRasterTris ? scene.RasterTriangles[ti].V2 : scene.Triangles[ti].V2;
+                    const float* uv0 = useRasterTris ? scene.RasterTriangles[ti].LmUv0 : scene.Triangles[ti].LmUv0;
+                    const float* uv1 = useRasterTris ? scene.RasterTriangles[ti].LmUv1 : scene.Triangles[ti].LmUv1;
+                    const float* uv2 = useRasterTris ? scene.RasterTriangles[ti].LmUv2 : scene.Triangles[ti].LmUv2;
+                    x0 = uv0[0] * m_AtlasRes; y0 = uv0[1] * m_AtlasRes;
+                    x1 = uv1[0] * m_AtlasRes; y1 = uv1[1] * m_AtlasRes;
+                    x2 = uv2[0] * m_AtlasRes; y2 = uv2[1] * m_AtlasRes;
+                    const float triArea = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+                    if (std::fabs(triArea) >= 1e-6f)
+                        invTriArea = 1.0f / triArea;
+                    else
+                        hasTri = false;
+                }
 
                 float st[3], sb[3];
                 BuildOrthonormalBasis(toSun, st, sb);
                 for (uint32_t s = 0; s < sunSamples; ++s)
                 {
                     uint32_t rng = pIdx * 1973u + s * 9277u + 17u;
+                    float samplePos[3] = { p[0], p[1], p[2] };
+                    if (hasTri)
+                    {
+                        const uint32_t gx = s % sunGridN;
+                        const uint32_t gy = s / sunGridN;
+                        const float sx = static_cast<float>(px) + (static_cast<float>(gx) + 0.15f + 0.70f * Rand01(rng)) / static_cast<float>(sunGridN);
+                        const float sy = static_cast<float>(py) + (static_cast<float>(gy) + 0.15f + 0.70f * Rand01(rng)) / static_cast<float>(sunGridN);
+                        float w0 = ((x1 - sx) * (y2 - sy) - (x2 - sx) * (y1 - sy)) * invTriArea;
+                        float w1 = ((x2 - sx) * (y0 - sy) - (x0 - sx) * (y2 - sy)) * invTriArea;
+                        float w2 = 1.0f - w0 - w1;
+                        w0 = std::max(0.0f, w0);
+                        w1 = std::max(0.0f, w1);
+                        w2 = std::max(0.0f, w2);
+                        const float wSum = w0 + w1 + w2;
+                        if (wSum > 1e-5f)
+                        {
+                            const float invSum = 1.0f / wSum;
+                            w0 *= invSum;
+                            w1 *= invSum;
+                            w2 *= invSum;
+                            samplePos[0] = w0 * v0[0] + w1 * v1[0] + w2 * v2[0];
+                            samplePos[1] = w0 * v0[1] + w1 * v1[1] + w2 * v2[1];
+                            samplePos[2] = w0 * v0[2] + w1 * v1[2] + w2 * v2[2];
+                        }
+                    }
+
                     const float r = std::sqrt(Rand01(rng)) * sunConeSin;
                     const float phi = 2.0f * kPi * Rand01(rng);
                     float dir[3] = {
@@ -352,9 +410,9 @@ namespace Renderer
                     Normalize3(dir);
 
                     BakerRay& ray = rayBatch[localIdx * sunSamples + s];
-                    ray.Origin[0] = p[0] + n[0] * 0.02f;
-                    ray.Origin[1] = p[1] + n[1] * 0.02f;
-                    ray.Origin[2] = p[2] + n[2] * 0.02f;
+                    ray.Origin[0] = samplePos[0] + n[0] * 0.02f;
+                    ray.Origin[1] = samplePos[1] + n[1] * 0.02f;
+                    ray.Origin[2] = samplePos[2] + n[2] * 0.02f;
                     ray.TMin = 0.01f;
                     std::copy_n(dir, 3, ray.Direction);
                     ray.TMax = maxRayLen;
@@ -529,8 +587,10 @@ namespace Renderer
             0.08);
         progress.Update(0.0, "Bilateral smoothing", true);
 
-        // 1-pass bilateral spatial smoothing over occupied chart texels.
+        // 1-pass normal-aware bilateral smoothing (Layer0) + coplanar AA tent filter (Layer1.a StaticSunVis).
         std::vector<float> smoothed0 = m_Layer0IrradianceRGBA32F;
+        std::vector<uint8_t> smoothed1Alpha(static_cast<size_t>(m_AtlasRes) * m_AtlasRes, 255u);
+        const bool hasNormals = (m_TexelNormalSNorm8.size() == static_cast<size_t>(m_AtlasRes) * m_AtlasRes * 3u);
         const int atlasDim = static_cast<int>(m_AtlasRes);
         #pragma omp parallel for schedule(static)
         for (int y = 0; y < atlasDim; ++y)
@@ -543,7 +603,13 @@ namespace Renderer
 
                 float accum[3] = {};
                 float wSum = 0.0f;
+                float visAccum = 0.0f;
+                float visWSum = 0.0f;
                 const float* cVal = &m_Layer0IrradianceRGBA32F[cIdx * 4u];
+                const float cnx = hasNormals ? (static_cast<float>(m_TexelNormalSNorm8[cIdx * 3u + 0u]) / 127.0f) : 0.0f;
+                const float cny = hasNormals ? (static_cast<float>(m_TexelNormalSNorm8[cIdx * 3u + 1u]) / 127.0f) : 1.0f;
+                const float cnz = hasNormals ? (static_cast<float>(m_TexelNormalSNorm8[cIdx * 3u + 2u]) / 127.0f) : 0.0f;
+
                 for (int dy = -1; dy <= 1; ++dy)
                 {
                     for (int dx = -1; dx <= 1; ++dx)
@@ -556,16 +622,35 @@ namespace Renderer
                         if (m_OccupiedMask[nIdx] == 0u)
                             continue;
 
-                        const float* nVal = &m_Layer0IrradianceRGBA32F[nIdx * 4u];
-                        const float diff =
-                            std::fabs(nVal[0] - cVal[0]) +
-                            std::fabs(nVal[1] - cVal[1]) +
-                            std::fabs(nVal[2] - cVal[2]);
-                        const float w = std::exp(-diff * 2.0f);
-                        accum[0] += nVal[0] * w;
-                        accum[1] += nVal[1] * w;
-                        accum[2] += nVal[2] * w;
-                        wSum += w;
+                        float nDot = 1.0f;
+                        if (hasNormals)
+                        {
+                            const float nnx = static_cast<float>(m_TexelNormalSNorm8[nIdx * 3u + 0u]) / 127.0f;
+                            const float nny = static_cast<float>(m_TexelNormalSNorm8[nIdx * 3u + 1u]) / 127.0f;
+                            const float nnz = static_cast<float>(m_TexelNormalSNorm8[nIdx * 3u + 2u]) / 127.0f;
+                            nDot = cnx * nnx + cny * nny + cnz * nnz;
+                        }
+
+                        if (nDot > 0.80f)
+                        {
+                            const float* nVal = &m_Layer0IrradianceRGBA32F[nIdx * 4u];
+                            const float diff =
+                                std::fabs(nVal[0] - cVal[0]) +
+                                std::fabs(nVal[1] - cVal[1]) +
+                                std::fabs(nVal[2] - cVal[2]);
+                            const float w = std::exp(-diff * 2.0f);
+                            accum[0] += nVal[0] * w;
+                            accum[1] += nVal[1] * w;
+                            accum[2] += nVal[2] * w;
+                            wSum += w;
+                        }
+
+                        if (nDot > 0.92f)
+                        {
+                            const float k = (dx == 0 && dy == 0) ? 4.0f : ((dx == 0 || dy == 0) ? 2.0f : 1.0f);
+                            visAccum += static_cast<float>(m_Layer1DirSunVisRGBA8[nIdx * 4u + 3u]) * k;
+                            visWSum += k;
+                        }
                     }
                 }
                 if (wSum > 0.0f)
@@ -574,9 +659,20 @@ namespace Renderer
                     smoothed0[cIdx * 4u + 1u] = accum[1] / wSum;
                     smoothed0[cIdx * 4u + 2u] = accum[2] / wSum;
                 }
+                if (visWSum > 0.0f)
+                    smoothed1Alpha[cIdx] = static_cast<uint8_t>(std::clamp(std::lround(visAccum / visWSum), 0l, 255l));
+                else
+                    smoothed1Alpha[cIdx] = m_Layer1DirSunVisRGBA8[cIdx * 4u + 3u];
             }
         }
         m_Layer0IrradianceRGBA32F.swap(smoothed0);
+        for (size_t i = 0; i < smoothed1Alpha.size(); ++i)
+        {
+            if (m_OccupiedMask[i] != 0u)
+                m_Layer1DirSunVisRGBA8[i * 4u + 3u] = smoothed1Alpha[i];
+        }
+        std::vector<uint8_t>().swap(smoothed1Alpha);
+        std::vector<int8_t>().swap(m_TexelNormalSNorm8);
 
         // Gutter dilation across tile borders using pre-allocated ping-pong buffers.
         std::vector<uint8_t> occ = m_OccupiedMask;
@@ -701,6 +797,8 @@ namespace Renderer
 
                 float minL = 1e9f;
                 float maxL = -1e9f;
+                float minVis = 1.0f;
+                float maxVis = 0.0f;
                 for (uint32_t y = y0; y < y1; ++y)
                 {
                     for (uint32_t x = x0; x < x1; ++x)
@@ -710,13 +808,16 @@ namespace Renderer
                             0.2126f * m_Layer0IrradianceRGBA32F[pIdx * 4u + 0u] +
                             0.7152f * m_Layer0IrradianceRGBA32F[pIdx * 4u + 1u] +
                             0.0722f * m_Layer0IrradianceRGBA32F[pIdx * 4u + 2u];
+                        const float vis = static_cast<float>(m_Layer1DirSunVisRGBA8[pIdx * 4u + 3u]) / 255.0f;
                         minL = std::min(minL, luma);
                         maxL = std::max(maxL, luma);
+                        minVis = std::min(minVis, vis);
+                        maxVis = std::max(maxVis, vis);
                     }
                 }
 
                 const float span = maxL - minL;
-                const bool isFlat = (span <= m_ConvergenceVarianceEps);
+                const bool isFlat = (span <= m_ConvergenceVarianceEps) && ((maxVis - minVis) <= 0.02f);
                 m_StaticMinMipMap[static_cast<size_t>(ty) * m_MinMipWidth + tx] = isFlat ? 4u : 0u;
                 if (isFlat)
                     ++flatCount;

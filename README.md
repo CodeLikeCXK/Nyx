@@ -312,9 +312,11 @@ $Baker  = ".\MiniEngine\Build\ARM64\Release\Output\NyxBakerCLI\NyxBakerCLI.exe"
 
 & $Baker cook-mesh     --input $Bistro
 & $Baker cook-vt       --input $Bistro --encoder auto --bc-quality fast --gpu-chunk 512
-& $Baker bake-lighting --input $Bistro --atlas-res 2048 --spp 16 --bounces 2 --verify-runtime
-& $Baker bake-probes   --input $Bistro --atlas-res 2048 --probe-grid 16 --spp 32 --verify-runtime
+& $Baker bake-lighting --input $Bistro --atlas-res 4096 --spp 16 --bounces 2 --encoder auto --verify-runtime
+& $Baker bake-probes   --input $Bistro --atlas-res 2048 --probe-grid 16 --spp 16 --verify-runtime
 ```
+
+> **Note:** When a sibling `.mini` exists, `bake-lighting` and `bake-probes` automatically stream proxy geometry from `.mini` (`ExtractProxyLodFromMini`: LOD0 cut for compact scenes `<= 1024` pages, coarsest root pages for massive scenes like Zorah) to avoid decoding multi-GB glTF files into RAM. Use `--mini <path>` to override or `--force-gltf` to bypass `.mini`. `bake-lighting` defaults to `--encoder auto` (GPU chunked BC6H+BC7 with CPU fallback) and `--bc-quality default` for clean shadow gradients.
 
 ### 3. Launch `SceneViewer` in Toaster Mode
 

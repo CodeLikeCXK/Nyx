@@ -96,6 +96,7 @@ namespace Renderer
         std::unordered_map<uint64_t, FeedCacheCell> m_FeedCache;
         std::vector<float> m_Layer0IrradianceRGBA32F;
         std::vector<uint8_t> m_Layer1DirSunVisRGBA8;
+        std::vector<int8_t> m_TexelNormalSNorm8;
         std::vector<uint8_t> m_OccupiedMask;
         std::vector<uint8_t> m_StaticMinMipMap;
         std::vector<VlmInstanceTransform> m_NodeLmTransforms;

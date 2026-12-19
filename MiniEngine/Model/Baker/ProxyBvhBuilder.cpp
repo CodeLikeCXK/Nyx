@@ -1,16 +1,28 @@
+#include "pch.h"
 #include "ProxyBvhBuilder.h"
+#include "AttributeCodec.h"
+#include "Compressed1Codec.h"
+#include "ConstantBuffers.h"
+#include "GeometryPageLayout.h"
 #include "glTFLoader.h"
 #include "LightmapUvGenerator.h"
+#include "Model.h"
 #include "ModelLoader.h"
+#include "Utility.h"
+#include "lz4.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Renderer
 {
@@ -295,13 +307,85 @@ namespace Renderer
             const float tExit = std::min({ tMax, std::max(t0x, t1x), std::max(t0y, t1y), std::max(t0z, t1z) });
             return tEnter <= tExit;
         }
+
+        constexpr size_t kMaxRasterTriangles = 6000000u;
+
+        struct AreaRankedTri
+        {
+            float Area = 0.0f;
+            Bvh4Triangle Tri = {};
+        };
+
+        struct MinAreaCompare
+        {
+            // std::make_heap builds a max-heap by default; reversing keeps smallest Area at front().
+            bool operator()(const AreaRankedTri& a, const AreaRankedTri& b) const
+            {
+                return a.Area > b.Area;
+            }
+        };
+
+        void PushBvhCandidate(std::vector<AreaRankedTri>& heap, size_t maxCount, const AreaRankedTri& item)
+        {
+            if (maxCount == 0u)
+                return;
+            if (heap.size() < maxCount)
+            {
+                heap.push_back(item);
+                if (heap.size() == maxCount)
+                    std::make_heap(heap.begin(), heap.end(), MinAreaCompare{});
+            }
+            else if (item.Area > heap.front().Area)
+            {
+                std::pop_heap(heap.begin(), heap.end(), MinAreaCompare{});
+                heap.back() = item;
+                std::push_heap(heap.begin(), heap.end(), MinAreaCompare{});
+            }
+        }
+
+        bool IsTriangleVisibleInAtlas(const VlmRasterTriangle& rt, uint32_t atlasRes)
+        {
+            const float res = static_cast<float>(atlasRes);
+            const float x0 = rt.LmUv0[0] * res;
+            const float y0 = rt.LmUv0[1] * res;
+            const float x1 = rt.LmUv1[0] * res;
+            const float y1 = rt.LmUv1[1] * res;
+            const float x2 = rt.LmUv2[0] * res;
+            const float y2 = rt.LmUv2[1] * res;
+            const float cross2d = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+            return std::fabs(cross2d) >= 1e-4f;
+        }
+
+        void TransformPointMatrix4(const Math::Matrix4& mat, const float in[3], float out[3])
+        {
+            const Math::Vector4 res = mat * Math::Vector3(in[0], in[1], in[2]);
+            out[0] = static_cast<float>(res.GetX());
+            out[1] = static_cast<float>(res.GetY());
+            out[2] = static_cast<float>(res.GetZ());
+        }
+
+        void Matrix4ToFloat16(const Math::Matrix4& mat, float out[16])
+        {
+            DirectX::XMFLOAT4X4 tmp;
+            DirectX::XMStoreFloat4x4(&tmp, static_cast<DirectX::XMMATRIX>(mat));
+            std::memcpy(out, &tmp, sizeof(float) * 16u);
+        }
+
+        void DampenAlbedo(float r, float g, float b, float outAlbedo[3])
+        {
+            const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            outAlbedo[0] = 0.65f * r + 0.35f * lum;
+            outAlbedo[1] = 0.65f * g + 0.35f * lum;
+            outAlbedo[2] = 0.65f * b + 0.35f * lum;
+        }
     }
 
     bool ProxyBvhBuilder::ExtractProxyLodFromGltf(
         const glTF::GltfAsset& asset,
         ProxySceneGeometry& outScene,
         uint32_t maxProxyTriangles,
-        uint32_t lmAtlasResolution) const
+        uint32_t lmAtlasResolution,
+        bool buildRasterTriangles) const
     {
         outScene = {};
         if (!asset.IsValid() || asset.m_Data == nullptr)
@@ -331,16 +415,60 @@ namespace Renderer
             if (curNode->has_mesh_gpu_instancing && curNode->mesh != nullptr &&
                 curNode->mesh_gpu_instancing.attributes_count > 0 && curNode->mesh_gpu_instancing.attributes[0].data != nullptr)
             {
-                const size_t instCount = curNode->mesh_gpu_instancing.attributes[0].data->count;
+                const auto& instancing = curNode->mesh_gpu_instancing;
+                const size_t instCount = instancing.attributes[0].data->count;
                 float parentM[16] = {};
                 cgltf_node_transform_world(curNode, parentM);
+                const Math::Matrix4 parentMat(parentM);
+
+                const cgltf_accessor* translation = nullptr;
+                const cgltf_accessor* rotation = nullptr;
+                const cgltf_accessor* scale = nullptr;
+                for (size_t ai = 0; ai < instancing.attributes_count; ++ai)
+                {
+                    const auto& attr = instancing.attributes[ai];
+                    if (attr.data == nullptr || attr.data->count != instCount || attr.name == nullptr)
+                        continue;
+                    if (std::strcmp(attr.name, "TRANSLATION") == 0)
+                        translation = attr.data;
+                    else if (std::strcmp(attr.name, "ROTATION") == 0)
+                        rotation = attr.data;
+                    else if (std::strcmp(attr.name, "SCALE") == 0)
+                        scale = attr.data;
+                }
+
+                glTF::GltfAsset::ScopedMeshoptGuard instGuard(asset);
+                const bool instAcquired = instGuard.AcquireNodeInstancing(curNode);
+
                 for (size_t i = 0; i < instCount; ++i)
                 {
                     const uint32_t instIdx = dfsNodeCount++;
                     ProxyNodeRef ref;
                     ref.Mesh = curNode->mesh;
                     ref.MatrixIdx = instIdx;
-                    std::copy_n(parentM, 16, ref.WorldMatrix);
+
+                    if (instAcquired)
+                    {
+                        float t[3] = { 0.0f, 0.0f, 0.0f };
+                        float r[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                        float s[3] = { 1.0f, 1.0f, 1.0f };
+                        if (translation != nullptr)
+                            cgltf_accessor_read_float(translation, i, t, 3);
+                        if (rotation != nullptr)
+                            cgltf_accessor_read_float(rotation, i, r, 4);
+                        if (scale != nullptr)
+                            cgltf_accessor_read_float(scale, i, s, 3);
+
+                        const Math::Quaternion q(DirectX::XMQuaternionNormalize(DirectX::XMVectorSet(r[0], r[1], r[2], r[3])));
+                        const Math::Matrix4 instLocal(
+                            Math::Matrix3(q) * Math::Matrix3::MakeScale(DirectX::XMFLOAT3(s[0], s[1], s[2])),
+                            Math::Vector3(t[0], t[1], t[2]));
+                        Matrix4ToFloat16(parentMat * instLocal, ref.WorldMatrix);
+                    }
+                    else
+                    {
+                        std::copy_n(parentM, 16, ref.WorldMatrix);
+                    }
                     nodeRefs.push_back(ref);
                 }
             }
@@ -513,15 +641,12 @@ namespace Renderer
             coveredAtlasArea += static_cast<double>(xf.ScaleU) * static_cast<double>(xf.ScaleV);
         outScene.LmCoverageRatio = static_cast<float>(std::clamp(coveredAtlasArea, 0.0, 1.0));
 
-        // Emit ALL scene triangles for hole-free VLM rasterization and rank by area for the BVH raytracer.
-        struct AreaRankedTri
-        {
-            float Area = 0.0f;
-            Bvh4Triangle Tri = {};
-        };
-        std::vector<AreaRankedTri> allBvhCandidates;
-        allBvhCandidates.reserve(static_cast<size_t>(std::min<uint64_t>(totalTris, 5000000ull)));
-        outScene.RasterTriangles.reserve(static_cast<size_t>(std::min<uint64_t>(totalTris, 5000000ull)));
+        // Emit atlas-visible raster triangles (capped) and maintain a bounded min-heap of largest-area BVH triangles.
+        const size_t targetMax = (maxProxyTriangles > 0u) ? maxProxyTriangles : 400000u;
+        std::vector<AreaRankedTri> bvhHeap;
+        bvhHeap.reserve(static_cast<size_t>(std::min<uint64_t>(totalTris, targetMax)));
+        if (buildRasterTriangles)
+            outScene.RasterTriangles.reserve(static_cast<size_t>(std::min<uint64_t>(totalTris, kMaxRasterTriangles)));
 
         Aabb sceneBox;
         for (const ProxyNodeRef& ref : nodeRefs)
@@ -568,47 +693,44 @@ namespace Renderer
                     sceneBox.Expand(rt.V0);
                     sceneBox.Expand(rt.V1);
                     sceneBox.Expand(rt.V2);
-                    outScene.RasterTriangles.push_back(rt);
 
-                    AreaRankedTri ranked;
-                    ranked.Area = 0.5f * normLen;
-                    std::copy_n(rt.V0, 3, ranked.Tri.V0);
-                    std::copy_n(rt.V1, 3, ranked.Tri.V1);
-                    std::copy_n(rt.V2, 3, ranked.Tri.V2);
-                    std::copy_n(rt.Normal, 3, ranked.Tri.Normal);
-                    std::copy_n(pd.Albedo, 3, ranked.Tri.Albedo);
-                    std::copy_n(pd.Emissive, 3, ranked.Tri.Emissive);
-                    std::copy_n(rt.LmUv0, 2, ranked.Tri.LmUv0);
-                    std::copy_n(rt.LmUv1, 2, ranked.Tri.LmUv1);
-                    std::copy_n(rt.LmUv2, 2, ranked.Tri.LmUv2);
-                    ranked.Tri.PrimitiveId = static_cast<uint32_t>(allBvhCandidates.size());
-                    allBvhCandidates.push_back(ranked);
+                    if (buildRasterTriangles &&
+                        outScene.RasterTriangles.size() < kMaxRasterTriangles &&
+                        IsTriangleVisibleInAtlas(rt, outScene.LmAtlasResolution))
+                    {
+                        outScene.RasterTriangles.push_back(rt);
+                    }
+
+                    const float triArea = 0.5f * normLen;
+                    if (bvhHeap.size() < targetMax || triArea > bvhHeap.front().Area)
+                    {
+                        AreaRankedTri ranked;
+                        ranked.Area = triArea;
+                        std::copy_n(rt.V0, 3, ranked.Tri.V0);
+                        std::copy_n(rt.V1, 3, ranked.Tri.V1);
+                        std::copy_n(rt.V2, 3, ranked.Tri.V2);
+                        std::copy_n(rt.Normal, 3, ranked.Tri.Normal);
+                        std::copy_n(pd.Albedo, 3, ranked.Tri.Albedo);
+                        std::copy_n(pd.Emissive, 3, ranked.Tri.Emissive);
+                        std::copy_n(rt.LmUv0, 2, ranked.Tri.LmUv0);
+                        std::copy_n(rt.LmUv1, 2, ranked.Tri.LmUv1);
+                        std::copy_n(rt.LmUv2, 2, ranked.Tri.LmUv2);
+                        PushBvhCandidate(bvhHeap, targetMax, ranked);
+                    }
                 }
             }
         }
 
-        if (outScene.RasterTriangles.empty() || allBvhCandidates.empty())
+        if (bvhHeap.empty())
             return false;
 
         std::copy_n(sceneBox.Min, 3, outScene.BoundsMin);
         std::copy_n(sceneBox.Max, 3, outScene.BoundsMax);
 
-        // Prioritize largest-area triangles for the BVH proxy so walls/roofs/floors never suffer modulo holes.
-        const size_t targetMax = (maxProxyTriangles > 0u) ? maxProxyTriangles : 400000u;
-        if (allBvhCandidates.size() > targetMax)
+        outScene.Triangles.resize(bvhHeap.size());
+        for (size_t i = 0; i < bvhHeap.size(); ++i)
         {
-            std::nth_element(
-                allBvhCandidates.begin(),
-                allBvhCandidates.begin() + targetMax,
-                allBvhCandidates.end(),
-                [](const AreaRankedTri& a, const AreaRankedTri& b) { return a.Area > b.Area; });
-            allBvhCandidates.resize(targetMax);
-        }
-
-        outScene.Triangles.resize(allBvhCandidates.size());
-        for (size_t i = 0; i < allBvhCandidates.size(); ++i)
-        {
-            outScene.Triangles[i] = allBvhCandidates[i].Tri;
+            outScene.Triangles[i] = bvhHeap[i].Tri;
             outScene.Triangles[i].PrimitiveId = static_cast<uint32_t>(i);
         }
 
@@ -621,6 +743,16 @@ namespace Renderer
         ProxySceneGeometry& outScene) const
     {
         (void)targetErr;
+        return ExtractProxyLodFromMini(miniPath, outScene, 400000u, 2048u, true);
+    }
+
+    bool ProxyBvhBuilder::ExtractProxyLodFromMini(
+        const std::wstring& miniPath,
+        ProxySceneGeometry& outScene,
+        uint32_t maxProxyTriangles,
+        uint32_t lmAtlasResolution,
+        bool buildRasterTriangles) const
+    {
         outScene = {};
         std::ifstream ifs(std::filesystem::path(miniPath), std::ios::binary);
         if (!ifs.is_open())
@@ -628,11 +760,562 @@ namespace Renderer
 
         Renderer::FileHeader hdr = {};
         ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-        if (!ifs.good() || std::memcmp(hdr.id, "MINI", 4) != 0)
+        if (!ifs.good() ||
+            std::memcmp(hdr.id, "MINI", 4) != 0 ||
+            hdr.version != CURRENT_MINI_FILE_VERSION ||
+            hdr.pageSizeInBytes != Renderer::kPageSizeInBytes)
+        {
+            std::fwprintf(stderr, L"[ProxyBvhBuilder] Invalid .mini header: %ls\n", miniPath.c_str());
+            return false;
+        }
+
+        if (hdr.numNodes == 0u || hdr.numMeshes == 0u || hdr.groupCount == 0u || hdr.pageCount == 0u)
             return false;
 
-        std::copy_n(hdr.minPos, 3, outScene.BoundsMin);
-        std::copy_n(hdr.maxPos, 3, outScene.BoundsMax);
+        // 1. Read flattened DFS scene graph & compute exact world matrices matching ModelInstance::Update.
+        std::vector<GraphNode> sceneGraph(hdr.numNodes);
+        ifs.read(reinterpret_cast<char*>(sceneGraph.data()), static_cast<std::streamsize>(hdr.numNodes * sizeof(GraphNode)));
+        if (!ifs.good())
+            return false;
+
+        std::vector<Math::Matrix4> nodeWorldMats(hdr.numNodes, Math::Matrix4(Math::kIdentity));
+        {
+            std::vector<Math::Matrix4> matrixStack;
+            Math::Matrix4 parentMatrix(Math::kIdentity);
+            for (uint32_t i = 0u; i < hdr.numNodes; ++i)
+            {
+                const GraphNode& node = sceneGraph[i];
+                Math::Matrix4 xform = node.xform;
+                if (node.staleMatrix)
+                    xform.Set3x3(Math::Matrix3(node.rotation) * Math::Matrix3::MakeScale(node.scale));
+                if (!node.skeletonRoot)
+                    xform = parentMatrix * xform;
+                if (node.matrixIdx < hdr.numNodes)
+                    nodeWorldMats[node.matrixIdx] = xform;
+
+                if (node.hasChildren)
+                {
+                    if (node.hasSibling)
+                        matrixStack.push_back(parentMatrix);
+                    parentMatrix = xform;
+                }
+                else if (!node.hasSibling)
+                {
+                    if (matrixStack.empty())
+                        break;
+                    parentMatrix = matrixStack.back();
+                    matrixStack.pop_back();
+                }
+            }
+        }
+        std::vector<GraphNode>().swap(sceneGraph);
+
+        // 2. Read variable-length Mesh records.
+        struct MiniMeshRef
+        {
+            uint16_t MatrixIdx = 0u;
+            std::vector<uint32_t> RootNodeIndices;
+        };
+        std::vector<MiniMeshRef> miniMeshes;
+        miniMeshes.reserve(hdr.numMeshes);
+        for (uint32_t i = 0u; i < hdr.numMeshes; ++i)
+        {
+            Mesh tempHead = {};
+            ifs.read(reinterpret_cast<char*>(&tempHead), sizeof(Mesh));
+            if (!ifs.good() || tempHead.numDraws == 0u)
+                return false;
+
+            MiniMeshRef mr;
+            mr.MatrixIdx = tempHead.matrixIdx;
+            mr.RootNodeIndices.reserve(tempHead.numDraws);
+            mr.RootNodeIndices.push_back(tempHead.draw[0].rootNodeIndex);
+            if (tempHead.numDraws > 1u)
+            {
+                std::vector<Mesh::Draw> extraDraws(tempHead.numDraws - 1u);
+                ifs.read(
+                    reinterpret_cast<char*>(extraDraws.data()),
+                    static_cast<std::streamsize>(extraDraws.size() * sizeof(Mesh::Draw)));
+                if (!ifs.good())
+                    return false;
+                for (const Mesh::Draw& d : extraDraws)
+                    mr.RootNodeIndices.push_back(d.rootNodeIndex);
+            }
+            miniMeshes.push_back(std::move(mr));
+        }
+
+        // 3. Read MaterialConstants for albedo/emissive bounce colors.
+        std::vector<MaterialConstants> materials(hdr.numMaterials);
+        if (hdr.numMaterials > 0u)
+        {
+            ifs.read(
+                reinterpret_cast<char*>(materials.data()),
+                static_cast<std::streamsize>(hdr.numMaterials * sizeof(MaterialConstants)));
+            if (!ifs.good())
+                return false;
+        }
+
+        // 4. Skip material bindings, texture strings, texture options, animations, joints, and cameras.
+        uint64_t skipBytes =
+            static_cast<uint64_t>(hdr.numMaterialBindings) * sizeof(MaterialTextureBindingData) +
+            static_cast<uint64_t>(hdr.stringTableSize) +
+            static_cast<uint64_t>(hdr.numTextures);
+        if (hdr.numAnimations > 0u)
+        {
+            skipBytes +=
+                static_cast<uint64_t>(hdr.keyFrameDataSize) +
+                static_cast<uint64_t>(hdr.numAnimationCurves) * sizeof(AnimationCurve) +
+                static_cast<uint64_t>(hdr.numAnimations) * sizeof(AnimationSet);
+        }
+        if (hdr.numJoints > 0u)
+            skipBytes += static_cast<uint64_t>(hdr.numJoints) * (sizeof(uint16_t) + sizeof(Math::Matrix4));
+        if (hdr.numCameras > 0u)
+            skipBytes += static_cast<uint64_t>(hdr.numCameras) * sizeof(CameraData);
+
+        ifs.seekg(static_cast<std::streamoff>(skipBytes), std::ios::cur);
+        if (!ifs.good())
+            return false;
+
+        // 5. Read Cluster LOD directory tables.
+        std::vector<GroupMetadata> groupMetadatas(hdr.groupCount);
+        ifs.read(
+            reinterpret_cast<char*>(groupMetadatas.data()),
+            static_cast<std::streamsize>(hdr.groupCount * sizeof(GroupMetadata)));
+
+        std::vector<HierarchyNode> hierarchyNodes(hdr.hierarchyNodeCount);
+        if (hdr.hierarchyNodeCount > 0u)
+        {
+            ifs.read(
+                reinterpret_cast<char*>(hierarchyNodes.data()),
+                static_cast<std::streamsize>(hdr.hierarchyNodeCount * sizeof(HierarchyNode)));
+        }
+
+        std::vector<PageMetadata> pageMetadatas(hdr.pageCount);
+        ifs.read(
+            reinterpret_cast<char*>(pageMetadatas.data()),
+            static_cast<std::streamsize>(hdr.pageCount * sizeof(PageMetadata)));
+
+        std::vector<uint32_t> pageGroupIndices(hdr.groupCount);
+        ifs.read(
+            reinterpret_cast<char*>(pageGroupIndices.data()),
+            static_cast<std::streamsize>(hdr.groupCount * sizeof(uint32_t)));
+
+        std::vector<PageCompressionInfo> pageCompInfos;
+        if (hdr.geometryCompressionType != Renderer::kGeometryCompressionNone)
+        {
+            pageCompInfos.resize(hdr.pageCount);
+            ifs.read(
+                reinterpret_cast<char*>(pageCompInfos.data()),
+                static_cast<std::streamsize>(hdr.pageCount * sizeof(PageCompressionInfo)));
+        }
+
+        if (!ifs.good() || static_cast<uint64_t>(ifs.tellg()) != hdr.geometryBlobOffset)
+        {
+            std::fwprintf(
+                stderr,
+                L"[ProxyBvhBuilder] Directory offset mismatch in %ls (tellg=%lld expected=%llu)\n",
+                miniPath.c_str(),
+                static_cast<long long>(ifs.tellg()),
+                static_cast<unsigned long long>(hdr.geometryBlobOffset));
+            return false;
+        }
+
+        // 6. Decide LOD cut: LOD0 for compact scenes (<= 1024 pages), root coarsest pages for massive scenes.
+        const bool useFineLod0 = (hdr.pageCount <= 1024u);
+
+        struct PageGroupJob
+        {
+            uint32_t RootNodeIdx = 0u;
+            uint32_t GroupId = 0u;
+        };
+        std::unordered_map<uint32_t, std::vector<PageGroupJob>> jobsByPage;
+        std::unordered_set<uint32_t> visitedRoots;
+        std::vector<uint32_t> dfsStack;
+
+        for (const MiniMeshRef& mr : miniMeshes)
+        {
+            for (uint32_t rootNodeIdx : mr.RootNodeIndices)
+            {
+                if (!visitedRoots.insert(rootNodeIdx).second)
+                    continue;
+                if (rootNodeIdx >= hierarchyNodes.size())
+                    continue;
+
+                dfsStack.clear();
+                dfsStack.push_back(rootNodeIdx);
+                while (!dfsStack.empty())
+                {
+                    const uint32_t nIdx = dfsStack.back();
+                    dfsStack.pop_back();
+                    if (nIdx >= hierarchyNodes.size())
+                        continue;
+
+                    const HierarchyNode& hNode = hierarchyNodes[nIdx];
+                    if (hNode.Internal.IsGroup == 0u)
+                    {
+                        const uint32_t start = hNode.Internal.ChildStartIndex;
+                        const uint32_t count = hNode.Internal.ChildCount;
+                        for (uint32_t ci = 0u; ci < count; ++ci)
+                        {
+                            if (start + ci < hierarchyNodes.size())
+                                dfsStack.push_back(start + ci);
+                        }
+                    }
+                    else
+                    {
+                        const uint32_t gId = hNode.Leaf.GroupIndex;
+                        if (gId >= groupMetadatas.size())
+                            continue;
+                        if (!useFineLod0 && std::bit_cast<uint32_t>(hNode.MaxParrentError) != 0x7f800000u)
+                            continue;
+                        const uint32_t pageIdx = groupMetadatas[gId].PageIndex;
+                        if (pageIdx < hdr.pageCount)
+                            jobsByPage[pageIdx].push_back({ rootNodeIdx, gId });
+                    }
+                }
+            }
+        }
+        std::vector<HierarchyNode>().swap(hierarchyNodes);
+        std::vector<PageMetadata>().swap(pageMetadatas);
+        std::vector<uint32_t>().swap(pageGroupIndices);
+
+        // Sort needed page indices ascending for sequential disk IO (each 256 KiB page decoded at most once).
+        std::vector<uint32_t> sortedPages;
+        sortedPages.reserve(jobsByPage.size());
+        for (const auto& kv : jobsByPage)
+            sortedPages.push_back(kv.first);
+        std::sort(sortedPages.begin(), sortedPages.end());
+
+        struct CompactTri
+        {
+            float V0[3];
+            float V1[3];
+            float V2[3];
+            float LmUv0[2];
+            float LmUv1[2];
+            float LmUv2[2];
+            uint16_t MaterialIdx;
+            uint8_t HasLmUv;
+        };
+        struct CachedMiniPrim
+        {
+            std::vector<CompactTri> Tris;
+        };
+        std::unordered_map<uint32_t, CachedMiniPrim> primCache;
+        primCache.reserve(visitedRoots.size());
+
+        std::vector<uint8_t> pageBuf(hdr.pageSizeInBytes);
+        std::vector<uint8_t> compBuf;
+        uint32_t totalMeshletsDecoded = 0u;
+        uint32_t meshletsWithLmUv = 0u;
+        uint64_t totalCachedTris = 0u;
+
+        for (uint32_t pageIdx : sortedPages)
+        {
+            if (hdr.geometryCompressionType == Renderer::kGeometryCompressionLZ4)
+            {
+                const PageCompressionInfo& pci = pageCompInfos[pageIdx];
+                if (pci.CompressedSize == 0u || pci.CompressedOffset > hdr.geometryBlobSize)
+                    continue;
+                compBuf.resize(pci.CompressedSize);
+                ifs.seekg(static_cast<std::streamoff>(hdr.geometryBlobOffset + pci.CompressedOffset), std::ios::beg);
+                ifs.read(reinterpret_cast<char*>(compBuf.data()), static_cast<std::streamsize>(pci.CompressedSize));
+                if (!ifs.good())
+                    continue;
+                const int decoded = LZ4_decompress_safe(
+                    reinterpret_cast<const char*>(compBuf.data()),
+                    reinterpret_cast<char*>(pageBuf.data()),
+                    static_cast<int>(pci.CompressedSize),
+                    static_cast<int>(hdr.pageSizeInBytes));
+                if (decoded <= 0)
+                    continue;
+            }
+            else
+            {
+                const uint64_t fileOff = hdr.geometryBlobOffset + static_cast<uint64_t>(pageIdx) * hdr.pageSizeInBytes;
+                ifs.seekg(static_cast<std::streamoff>(fileOff), std::ios::beg);
+                ifs.read(reinterpret_cast<char*>(pageBuf.data()), static_cast<std::streamsize>(hdr.pageSizeInBytes));
+                if (!ifs.good())
+                    continue;
+            }
+
+            const auto& jobs = jobsByPage[pageIdx];
+            for (const PageGroupJob& job : jobs)
+            {
+                const GroupMetadata& gm = groupMetadatas[job.GroupId];
+                if (gm.SizeBytes < sizeof(GroupHeader) ||
+                    static_cast<uint64_t>(gm.OffsetInPage) + gm.SizeBytes > pageBuf.size())
+                    continue;
+
+                const uint8_t* groupPtr = pageBuf.data() + gm.OffsetInPage;
+                const uint32_t groupBytes = gm.SizeBytes;
+                GroupHeader gHdr = {};
+                std::memcpy(&gHdr, groupPtr, sizeof(GroupHeader));
+                if (sizeof(GroupHeader) + static_cast<uint64_t>(gHdr.MeshletCount) * sizeof(MeshletHeader) > groupBytes)
+                    continue;
+
+                CachedMiniPrim& cachedPrim = primCache[job.RootNodeIdx];
+                for (uint32_t mi = 0u; mi < gHdr.MeshletCount; ++mi)
+                {
+                    MeshletHeader mh = {};
+                    std::memcpy(&mh, groupPtr + sizeof(GroupHeader) + mi * sizeof(MeshletHeader), sizeof(MeshletHeader));
+                    if (useFineLod0 && mh.LODLevel != 0u)
+                        continue;
+
+                    const uint32_t vertCount = static_cast<uint32_t>(mh.VertexCountMinusOne) + 1u;
+                    const uint32_t triCount = static_cast<uint32_t>(mh.TriangleCountMinusOne) + 1u;
+                    if (vertCount == 0u || vertCount > MESHLET_MAX_VERTICES || triCount == 0u || triCount > MESHLET_MAX_TRIANGLES)
+                        continue;
+                    if (mh.PositionOffset + kCompressed1HeaderBytes > groupBytes ||
+                        mh.AttributeOffset > groupBytes ||
+                        mh.TriangleOffset + triCount * 3u > groupBytes)
+                        continue;
+
+                    ++totalMeshletsDecoded;
+                    const uint8_t* posBlock = groupPtr + mh.PositionOffset;
+                    const size_t posAvail = groupBytes - mh.PositionOffset;
+                    const Compressed1HeaderCPU posHdr = ParseCompressed1Header(posBlock);
+
+                    float localPos[MESHLET_MAX_VERTICES][3] = {};
+                    for (uint32_t vi = 0u; vi < vertCount; ++vi)
+                        DecodeCompressed1Position(posBlock, posAvail, posHdr, vi, localPos[vi]);
+
+                    // Walk AttributeOffset in exact GeometryCommon.slang order: [UV0?] [UV1?] [LM_UV?] [Normal].
+                    uint32_t cursor = mh.AttributeOffset;
+                    if ((mh.PSOFlags & PSOFlags::kHasUV0) != 0u && cursor + kCompressedUvHeaderBytes <= groupBytes)
+                    {
+                        const CompressedUvHeaderCPU uv0Hdr = ParseCompressedUvHeader(groupPtr + cursor);
+                        cursor += GetCompressedUvBlockAlignedBytes(vertCount, uv0Hdr.strideBits);
+                    }
+                    if ((mh.PSOFlags & PSOFlags::kHasUV1) != 0u && cursor + kCompressedUvHeaderBytes <= groupBytes)
+                    {
+                        const CompressedUvHeaderCPU uv1Hdr = ParseCompressedUvHeader(groupPtr + cursor);
+                        cursor += GetCompressedUvBlockAlignedBytes(vertCount, uv1Hdr.strideBits);
+                    }
+
+                    bool hasLmUv = false;
+                    float localLmUv[MESHLET_MAX_VERTICES][2] = {};
+                    if ((mh.PSOFlags & PSOFlags::kHasLmUv) != 0u && cursor + kCompressedUvHeaderBytes <= groupBytes)
+                    {
+                        const CompressedUvHeaderCPU lmHdr = ParseCompressedUvHeader(groupPtr + cursor);
+                        const uint8_t* lmBlock = groupPtr + cursor;
+                        const size_t lmAvail = groupBytes - cursor;
+                        for (uint32_t vi = 0u; vi < vertCount; ++vi)
+                            DecodeCompressedUv(lmBlock, lmAvail, lmHdr, vi, localLmUv[vi]);
+                        hasLmUv = true;
+                        ++meshletsWithLmUv;
+                    }
+
+                    const uint8_t* triPtr = groupPtr + mh.TriangleOffset;
+                    const size_t oldSize = cachedPrim.Tris.size();
+                    cachedPrim.Tris.reserve(oldSize + triCount);
+                    for (uint32_t ti = 0u; ti < triCount; ++ti)
+                    {
+                        const uint32_t i0 = triPtr[ti * 3u + 0u];
+                        const uint32_t i1 = triPtr[ti * 3u + 1u];
+                        const uint32_t i2 = triPtr[ti * 3u + 2u];
+                        if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount)
+                            continue;
+
+                        CompactTri ct = {};
+                        std::copy_n(localPos[i0], 3, ct.V0);
+                        std::copy_n(localPos[i1], 3, ct.V1);
+                        std::copy_n(localPos[i2], 3, ct.V2);
+                        if (hasLmUv)
+                        {
+                            std::copy_n(localLmUv[i0], 2, ct.LmUv0);
+                            std::copy_n(localLmUv[i1], 2, ct.LmUv1);
+                            std::copy_n(localLmUv[i2], 2, ct.LmUv2);
+                            ct.HasLmUv = 1u;
+                        }
+                        ct.MaterialIdx = mh.MaterialBufferIndex;
+                        cachedPrim.Tris.push_back(ct);
+                        ++totalCachedTris;
+                    }
+                }
+            }
+        }
+        std::vector<uint8_t>().swap(pageBuf);
+        std::vector<uint8_t>().swap(compBuf);
+        std::vector<GroupMetadata>().swap(groupMetadatas);
+        std::vector<PageCompressionInfo>().swap(pageCompInfos);
+
+        if (totalCachedTris == 0u)
+        {
+            std::fwprintf(stderr, L"[ProxyBvhBuilder] No triangles extracted from %ls\n", miniPath.c_str());
+            return false;
+        }
+
+        // 7. Compute world-space surface area per MatrixIdx & pack disjoint BC-aligned atlas rects.
+        std::vector<float> nodeWorldAreas(hdr.numNodes, 0.0f);
+        uint64_t totalInstancedTris = 0u;
+        for (const MiniMeshRef& mr : miniMeshes)
+        {
+            if (mr.MatrixIdx >= nodeWorldMats.size())
+                continue;
+            const Math::Matrix4& worldMat = nodeWorldMats[mr.MatrixIdx];
+            double areaSum = 0.0;
+            for (uint32_t rootNodeIdx : mr.RootNodeIndices)
+            {
+                auto it = primCache.find(rootNodeIdx);
+                if (it == primCache.end())
+                    continue;
+                for (const CompactTri& ct : it->second.Tris)
+                {
+                    float w0[3], w1[3], w2[3];
+                    TransformPointMatrix4(worldMat, ct.V0, w0);
+                    TransformPointMatrix4(worldMat, ct.V1, w1);
+                    TransformPointMatrix4(worldMat, ct.V2, w2);
+                    const float e1[3] = { w1[0] - w0[0], w1[1] - w0[1], w1[2] - w0[2] };
+                    const float e2[3] = { w2[0] - w0[0], w2[1] - w0[1], w2[2] - w0[2] };
+                    const float nx = e1[1] * e2[2] - e1[2] * e2[1];
+                    const float ny = e1[2] * e2[0] - e1[0] * e2[2];
+                    const float nz = e1[0] * e2[1] - e1[1] * e2[0];
+                    areaSum += 0.5 * std::sqrt(static_cast<double>(nx) * nx + static_cast<double>(ny) * ny + static_cast<double>(nz) * nz);
+                    ++totalInstancedTris;
+                }
+            }
+            nodeWorldAreas[mr.MatrixIdx] = std::max(nodeWorldAreas[mr.MatrixIdx], static_cast<float>(areaSum));
+        }
+
+        if (totalInstancedTris == 0u)
+            return false;
+
+        outScene.SourceTriangleCount = static_cast<uint32_t>(std::min<uint64_t>(totalInstancedTris, UINT32_MAX));
+        outScene.LmAtlasResolution = std::max(64u, lmAtlasResolution);
+        outScene.LmChartCount = totalMeshletsDecoded;
+
+        if (!LightmapUvGenerator::PackInstanceRectsToAtlas(
+                nodeWorldAreas,
+                outScene.LmAtlasResolution,
+                4u,
+                outScene.NodeLmTransforms))
+        {
+            std::fwprintf(stderr, L"[ProxyBvhBuilder] PackInstanceRectsToAtlas failed (atlasRes=%u, nodes=%u)\n",
+                outScene.LmAtlasResolution, hdr.numNodes);
+            return false;
+        }
+
+        double coveredAtlasArea = 0.0;
+        for (const VlmInstanceTransform& xf : outScene.NodeLmTransforms)
+            coveredAtlasArea += static_cast<double>(xf.ScaleU) * static_cast<double>(xf.ScaleV);
+        outScene.LmCoverageRatio = static_cast<float>(std::clamp(coveredAtlasArea, 0.0, 1.0));
+
+        // 8. Stream instances into bounded BVH min-heap and capped atlas-visible RasterTriangles.
+        const size_t targetMax = (maxProxyTriangles > 0u) ? maxProxyTriangles : 400000u;
+        std::vector<AreaRankedTri> bvhHeap;
+        bvhHeap.reserve(static_cast<size_t>(std::min<uint64_t>(totalInstancedTris, targetMax)));
+        if (buildRasterTriangles)
+            outScene.RasterTriangles.reserve(static_cast<size_t>(std::min<uint64_t>(totalInstancedTris, kMaxRasterTriangles)));
+
+        Aabb sceneBox;
+        for (const MiniMeshRef& mr : miniMeshes)
+        {
+            if (mr.MatrixIdx >= nodeWorldMats.size())
+                continue;
+            const Math::Matrix4& worldMat = nodeWorldMats[mr.MatrixIdx];
+            const VlmInstanceTransform& xf = outScene.NodeLmTransforms[mr.MatrixIdx];
+            const bool xfValid = (xf.ScaleU > 0.0f && xf.ScaleV > 0.0f);
+
+            for (uint32_t rootNodeIdx : mr.RootNodeIndices)
+            {
+                auto it = primCache.find(rootNodeIdx);
+                if (it == primCache.end())
+                    continue;
+                for (const CompactTri& ct : it->second.Tris)
+                {
+                    VlmRasterTriangle rt = {};
+                    TransformPointMatrix4(worldMat, ct.V0, rt.V0);
+                    TransformPointMatrix4(worldMat, ct.V1, rt.V1);
+                    TransformPointMatrix4(worldMat, ct.V2, rt.V2);
+
+                    const float e1[3] = { rt.V1[0] - rt.V0[0], rt.V1[1] - rt.V0[1], rt.V1[2] - rt.V0[2] };
+                    const float e2[3] = { rt.V2[0] - rt.V0[0], rt.V2[1] - rt.V0[1], rt.V2[2] - rt.V0[2] };
+                    const float nx = e1[1] * e2[2] - e1[2] * e2[1];
+                    const float ny = e1[2] * e2[0] - e1[0] * e2[2];
+                    const float nz = e1[0] * e2[1] - e1[1] * e2[0];
+                    const float lenSq = nx * nx + ny * ny + nz * nz;
+                    if (lenSq <= 1e-12f)
+                        continue;
+                    const float normLen = std::sqrt(lenSq);
+                    const float invLen = 1.0f / normLen;
+                    rt.Normal[0] = nx * invLen;
+                    rt.Normal[1] = ny * invLen;
+                    rt.Normal[2] = nz * invLen;
+
+                    if (ct.HasLmUv != 0u && xfValid)
+                    {
+                        rt.LmUv0[0] = xf.OffsetU + ct.LmUv0[0] * xf.ScaleU;
+                        rt.LmUv0[1] = xf.OffsetV + ct.LmUv0[1] * xf.ScaleV;
+                        rt.LmUv1[0] = xf.OffsetU + ct.LmUv1[0] * xf.ScaleU;
+                        rt.LmUv1[1] = xf.OffsetV + ct.LmUv1[1] * xf.ScaleV;
+                        rt.LmUv2[0] = xf.OffsetU + ct.LmUv2[0] * xf.ScaleU;
+                        rt.LmUv2[1] = xf.OffsetV + ct.LmUv2[1] * xf.ScaleV;
+                    }
+
+                    sceneBox.Expand(rt.V0);
+                    sceneBox.Expand(rt.V1);
+                    sceneBox.Expand(rt.V2);
+
+                    if (buildRasterTriangles &&
+                        ct.HasLmUv != 0u &&
+                        outScene.RasterTriangles.size() < kMaxRasterTriangles &&
+                        IsTriangleVisibleInAtlas(rt, outScene.LmAtlasResolution))
+                    {
+                        outScene.RasterTriangles.push_back(rt);
+                    }
+
+                    const float triArea = 0.5f * normLen;
+                    if (bvhHeap.size() < targetMax || triArea > bvhHeap.front().Area)
+                    {
+                        AreaRankedTri ranked;
+                        ranked.Area = triArea;
+                        std::copy_n(rt.V0, 3, ranked.Tri.V0);
+                        std::copy_n(rt.V1, 3, ranked.Tri.V1);
+                        std::copy_n(rt.V2, 3, ranked.Tri.V2);
+                        std::copy_n(rt.Normal, 3, ranked.Tri.Normal);
+                        if (ct.MaterialIdx < materials.size())
+                        {
+                            const MaterialConstants& mc = materials[ct.MaterialIdx];
+                            DampenAlbedo(mc.baseColorFactor[0], mc.baseColorFactor[1], mc.baseColorFactor[2], ranked.Tri.Albedo);
+                            std::copy_n(mc.emissiveFactor, 3, ranked.Tri.Emissive);
+                        }
+                        else
+                        {
+                            ranked.Tri.Albedo[0] = ranked.Tri.Albedo[1] = ranked.Tri.Albedo[2] = 0.65f;
+                        }
+                        std::copy_n(rt.LmUv0, 2, ranked.Tri.LmUv0);
+                        std::copy_n(rt.LmUv1, 2, ranked.Tri.LmUv1);
+                        std::copy_n(rt.LmUv2, 2, ranked.Tri.LmUv2);
+                        PushBvhCandidate(bvhHeap, targetMax, ranked);
+                    }
+                }
+            }
+        }
+
+        if (bvhHeap.empty())
+            return false;
+
+        std::copy_n(sceneBox.Min, 3, outScene.BoundsMin);
+        std::copy_n(sceneBox.Max, 3, outScene.BoundsMax);
+
+        outScene.Triangles.resize(bvhHeap.size());
+        for (size_t i = 0; i < bvhHeap.size(); ++i)
+        {
+            outScene.Triangles[i] = bvhHeap[i].Tri;
+            outScene.Triangles[i].PrimitiveId = static_cast<uint32_t>(i);
+        }
+
+        std::wprintf(
+            L"[ProxyBvhBuilder] Extracted .mini (%hs): pagesRead=%zu/%u, meshlets=%u (lmUv=%u), sourceTris=%llu, proxyTris=%zu, rasterTris=%zu, cov=%.1f%%\n",
+            useFineLod0 ? "LOD0" : "RootPages",
+            sortedPages.size(),
+            hdr.pageCount,
+            totalMeshletsDecoded,
+            meshletsWithLmUv,
+            static_cast<unsigned long long>(totalInstancedTris),
+            outScene.Triangles.size(),
+            outScene.RasterTriangles.size(),
+            outScene.LmCoverageRatio * 100.0f);
         return true;
     }
 

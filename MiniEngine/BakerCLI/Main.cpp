@@ -40,10 +40,13 @@ namespace
         std::wstring Command;
         std::wstring InputPath;
         std::wstring OutputPath;
+        std::wstring MiniPath;
         bool UseWarp = false;
         bool ProbeOnly = false;
         bool ForceRebuild = false;
+        bool ForceGltf = false;
         bool VerifyRuntime = false;
+        bool BcQualityExplicit = false;
         uint32_t AtlasResolution = 512u;
         uint32_t SamplesPerTexel = 8u;
         uint32_t BounceCount = 2u;
@@ -80,18 +83,21 @@ namespace
             L"  cook-vt         --input <scene.gltf> [--output <scene.nyxvt>] [--force]\n"
             L"                  [--encoder <auto|gpu|cpu>] [--bc-quality <fast|default|high>] [--gpu-chunk <N>]\n"
             L"  cook-shaders    [--output <Shaders_sm62.nyxshdr>] [--warp]\n"
-            L"  bake-lighting   [--input <scene.gltf>] [--probe-only] [--warp] [--verify-runtime]\n"
+            L"  bake-lighting   [--input <scene.gltf>] [--mini <scene.mini>] [--force-gltf] [--probe-only] [--warp] [--verify-runtime]\n"
             L"                  [--atlas-res <N>] [--spp <N>] [--bounces <N>] [--max-proxy-tris <N>]\n"
-            L"                  [--bc-quality <fast|default|high>] [--sun-azimuth <deg>] [--sun-elevation <deg>] [--sun-diameter <deg>]\n"
-            L"  bake-probes     [--input <scene.gltf>] [--probe-only] [--warp] [--verify-runtime]\n"
+            L"                  [--encoder <auto|gpu|cpu>] [--gpu-chunk <N>] [--bc-quality <fast|default|high>]\n"
+            L"                  [--sun-azimuth <deg>] [--sun-elevation <deg>] [--sun-diameter <deg>]\n"
+            L"  bake-probes     [--input <scene.gltf>] [--mini <scene.mini>] [--force-gltf] [--probe-only] [--warp] [--verify-runtime]\n"
             L"                  [--probe-grid <N>] [--spp <N>] [--max-proxy-tris <N>]\n\n"
             L"Options:\n"
             L"  --help, -h         Show this help message\n"
+            L"  --mini <path>      Explicit .mini cache for proxy extraction (auto-detected beside --input)\n"
+            L"  --force-gltf       Bypass sibling .mini and extract proxy directly from glTF\n"
             L"  --warp             Force WARP software D3D12 adapter for headless GPU checks\n"
             L"  --probe-only       Probe D3D12 DeviceCaps & FeatureTier without writing baked archives\n"
             L"  --verify-runtime   Load back baked archives & test LightingPolicy mode resolution\n"
             L"  --encoder <mode>   BC6H/BC7 encoder selection: auto (default), gpu, cpu\n"
-            L"  --bc-quality <q>   BC7 quality tier: fast (default, BC7_QUICK), default, high\n"
+            L"  --bc-quality <q>   BC7 quality tier: fast, default (VLM default), high\n"
             L"  --gpu-chunk <N>    Max GPU compression tile edge in pixels (128..1024, default 512)\n"
             L"  --force            Rebuild output even if up to date\n");
     }
@@ -117,6 +123,10 @@ namespace
                 outOpts.InputPath = argv[++i];
             else if ((arg == L"--output" || arg == L"-o") && i + 1 < argc)
                 outOpts.OutputPath = argv[++i];
+            else if (arg == L"--mini" && i + 1 < argc)
+                outOpts.MiniPath = argv[++i];
+            else if (arg == L"--force-gltf")
+                outOpts.ForceGltf = true;
             else if (arg == L"--warp")
                 outOpts.UseWarp = true;
             else if (arg == L"--probe-only")
@@ -160,6 +170,7 @@ namespace
                     outOpts.BcQuality = TextureBcQuality::High;
                 else
                     outOpts.BcQuality = TextureBcQuality::Fast;
+                outOpts.BcQualityExplicit = true;
             }
             else if (arg == L"--gpu-chunk" && i + 1 < argc)
             {
@@ -168,6 +179,24 @@ namespace
         }
 
         return !outOpts.Command.empty();
+    }
+
+    std::wstring ResolveMiniPath(const BakerCliOptions& opts)
+    {
+        if (!opts.MiniPath.empty())
+            return opts.MiniPath;
+        if (opts.InputPath.empty())
+            return L"";
+        if (Utility::ToLower(Utility::GetFileExtension(opts.InputPath)) == L"mini")
+            return opts.InputPath;
+        if (!opts.ForceGltf)
+        {
+            const std::wstring sibling = Utility::RemoveExtension(opts.InputPath) + L".mini";
+            std::error_code ec;
+            if (std::filesystem::exists(sibling, ec) && !ec)
+                return sibling;
+        }
+        return L"";
     }
 
     void PrintDeviceCapsSummary(const Graphics::DeviceCaps& caps)
@@ -370,21 +399,35 @@ public:
             return 2;
         }
 
-        glTF::GltfAsset asset(opts.InputPath);
-        if (!asset.IsValid())
-        {
-            std::fwprintf(stderr, L"Error: Failed to parse glTF asset: %ls\n", opts.InputPath.c_str());
-            Graphics::ShutdownHeadless();
-            return 1;
-        }
-
+        const std::wstring miniPath = ResolveMiniPath(opts);
         Renderer::ProxyBvhBuilder bvhBuilder;
         Renderer::ProxySceneGeometry scene;
-        if (!bvhBuilder.ExtractProxyLodFromGltf(asset, scene, opts.MaxProxyTris, opts.AtlasResolution))
+        if (!miniPath.empty())
         {
-            std::fwprintf(stderr, L"Error: ProxyBvhBuilder::ExtractProxyLodFromGltf failed.\n");
-            Graphics::ShutdownHeadless();
-            return 1;
+            std::wprintf(L"[bake-lighting] Extracting proxy geometry from .mini: %ls\n", miniPath.c_str());
+            if (!bvhBuilder.ExtractProxyLodFromMini(miniPath, scene, opts.MaxProxyTris, opts.AtlasResolution, true))
+            {
+                std::fwprintf(stderr, L"Error: ProxyBvhBuilder::ExtractProxyLodFromMini failed.\n");
+                Graphics::ShutdownHeadless();
+                return 1;
+            }
+        }
+        else
+        {
+            std::wprintf(L"[bake-lighting] Extracting proxy geometry from glTF: %ls\n", opts.InputPath.c_str());
+            glTF::GltfAsset asset(opts.InputPath);
+            if (!asset.IsValid())
+            {
+                std::fwprintf(stderr, L"Error: Failed to parse glTF asset: %ls\n", opts.InputPath.c_str());
+                Graphics::ShutdownHeadless();
+                return 1;
+            }
+            if (!bvhBuilder.ExtractProxyLodFromGltf(asset, scene, opts.MaxProxyTris, opts.AtlasResolution, true))
+            {
+                std::fwprintf(stderr, L"Error: ProxyBvhBuilder::ExtractProxyLodFromGltf failed.\n");
+                Graphics::ShutdownHeadless();
+                return 1;
+            }
         }
 
         Renderer::Bvh4Blas blas;
@@ -405,9 +448,10 @@ public:
             return 1;
         }
 
+        const TextureBcQuality vlmBcQuality = opts.BcQualityExplicit ? opts.BcQuality : TextureBcQuality::Default;
         TextureCompressPolicy texPolicy;
-        texPolicy.EncoderMode = TextureBcEncoderMode::CpuOnly;
-        texPolicy.Quality = opts.BcQuality;
+        texPolicy.EncoderMode = opts.UseWarp ? TextureBcEncoderMode::CpuOnly : opts.EncoderMode;
+        texPolicy.Quality = vlmBcQuality;
         texPolicy.GpuTileChunkDim = opts.GpuChunkDim;
         SetTextureCompressPolicy(texPolicy);
 
@@ -416,7 +460,8 @@ public:
         cfg.SamplesPerTexel = opts.SamplesPerTexel;
         cfg.BounceCount = opts.BounceCount;
         cfg.SunAngularDiameterDeg = opts.SunAngularDiameterDeg;
-        cfg.BcQuality = opts.BcQuality;
+        cfg.BcQuality = vlmBcQuality;
+        cfg.ParallelCpuBcEncode = (texPolicy.EncoderMode == TextureBcEncoderMode::CpuOnly);
         ComputeSunDirection(opts.SunAzimuthDeg, opts.SunElevationDeg, cfg.SunDirection);
 
         std::wprintf(
@@ -459,7 +504,9 @@ public:
         stats.PrunedFlatTiles = vlmBaker.PruneFlatTilesToStaticMinMip();
         stats.TotalTiles = vlmBaker.GetMinMipWidth() * vlmBaker.GetMinMipHeight();
 
-        const std::wstring miniPath = Utility::RemoveExtension(opts.InputPath) + L".mini";
+        const std::wstring manifestMiniPath = !miniPath.empty()
+            ? miniPath
+            : (Utility::RemoveExtension(opts.InputPath) + L".mini");
         const std::wstring vlmPath = opts.OutputPath.empty()
             ? (Utility::RemoveExtension(opts.InputPath) + L".vlm.nyxvt")
             : opts.OutputPath;
@@ -467,7 +514,7 @@ public:
 
         std::wprintf(L"[bake-lighting] Stage 4: ExportNyxVtAndManifest -> %ls\n", vlmPath.c_str());
         std::string exportErr;
-        if (!vlmBaker.ExportNyxVtAndManifest(vlmPath, manifestPath, miniPath, cfg, { 1u }, &exportErr))
+        if (!vlmBaker.ExportNyxVtAndManifest(vlmPath, manifestPath, manifestMiniPath, cfg, { 1u }, &exportErr))
         {
             std::fwprintf(stderr, L"Error: ExportNyxVtAndManifest failed: %hs\n", exportErr.c_str());
             rayTracer.ReleaseAccelStructure();
@@ -563,20 +610,34 @@ public:
             return 2;
         }
 
-        glTF::GltfAsset asset(opts.InputPath);
-        if (!asset.IsValid())
-        {
-            std::fwprintf(stderr, L"Error: Failed to parse glTF asset: %ls\n", opts.InputPath.c_str());
-            Graphics::ShutdownHeadless();
-            return 1;
-        }
-
+        const std::wstring miniPath = ResolveMiniPath(opts);
         Renderer::ProxyBvhBuilder bvhBuilder;
         Renderer::ProxySceneGeometry scene;
-        if (!bvhBuilder.ExtractProxyLodFromGltf(asset, scene, opts.MaxProxyTris, opts.AtlasResolution))
+        if (!miniPath.empty())
         {
-            Graphics::ShutdownHeadless();
-            return 1;
+            std::wprintf(L"[bake-probes] Extracting proxy geometry from .mini: %ls\n", miniPath.c_str());
+            if (!bvhBuilder.ExtractProxyLodFromMini(miniPath, scene, opts.MaxProxyTris, opts.AtlasResolution, false))
+            {
+                std::fwprintf(stderr, L"Error: ProxyBvhBuilder::ExtractProxyLodFromMini failed.\n");
+                Graphics::ShutdownHeadless();
+                return 1;
+            }
+        }
+        else
+        {
+            std::wprintf(L"[bake-probes] Extracting proxy geometry from glTF: %ls\n", opts.InputPath.c_str());
+            glTF::GltfAsset asset(opts.InputPath);
+            if (!asset.IsValid())
+            {
+                std::fwprintf(stderr, L"Error: Failed to parse glTF asset: %ls\n", opts.InputPath.c_str());
+                Graphics::ShutdownHeadless();
+                return 1;
+            }
+            if (!bvhBuilder.ExtractProxyLodFromGltf(asset, scene, opts.MaxProxyTris, opts.AtlasResolution, false))
+            {
+                Graphics::ShutdownHeadless();
+                return 1;
+            }
         }
 
         Renderer::Bvh4Blas blas;

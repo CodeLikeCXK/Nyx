@@ -297,7 +297,7 @@ bool SampleVlmSoftwareVt(
 
     const float dist = length(posW - ViewerPos);
     const uint maxStreamMip = (g_VlmConstants.FirstTailMip > 0u) ? (g_VlmConstants.FirstTailMip - 1u) : 0u;
-    const float desiredMipF = clamp(log2(max(dist, 1.0f) * 0.08f), 0.0f, float(maxStreamMip));
+    const float desiredMipF = clamp(log2(max(dist, 1.0f) * 0.04f), 0.0f, float(maxStreamMip));
     const uint desiredMip = min(uint(desiredMipF), maxStreamMip);
     const float mipFrac = saturate(desiredMipF - float(desiredMip));
 
