@@ -65,19 +65,103 @@ namespace Renderer
         m_Header.GridDim[2] = nz;
         m_Header.ProbeCount = nx * ny * nz;
 
+        // Estimate walkable vertical band from upward-facing triangles so probes concentrate near streets/interiors.
+        std::vector<float> floorYs;
+        floorYs.reserve(std::min<size_t>(scene.Triangles.size(), 65536u));
+        const size_t triStride = std::max<size_t>(1u, scene.Triangles.size() / 65536u);
+        for (size_t i = 0u; i < scene.Triangles.size(); i += triStride)
+        {
+            const Bvh4Triangle& tri = scene.Triangles[i];
+            if (tri.Normal[1] > 0.7f)
+            {
+                const float cy = (tri.V0[1] + tri.V1[1] + tri.V2[1]) / 3.0f;
+                floorYs.push_back(cy);
+            }
+        }
+        float groundY = scene.BoundsMin[1];
+        if (!floorYs.empty())
+        {
+            std::sort(floorYs.begin(), floorYs.end());
+            groundY = floorYs[floorYs.size() * 15u / 100u];
+        }
+
         for (int a = 0; a < 3; ++a)
         {
             const float span = std::max(1.0f, scene.BoundsMax[a] - scene.BoundsMin[a]);
             m_Header.GridOrigin[a] = scene.BoundsMin[a] + 0.05f * span;
             m_Header.CellSpacing[a] = (span * 0.90f) / static_cast<float>(std::max(1u, cfg.GridDim[a] - 1u));
         }
+        if (scene.BoundsMax[1] - scene.BoundsMin[1] > 14.0f)
+        {
+            const float yOrigin = std::max(scene.BoundsMin[1] + 0.5f, groundY + 0.75f);
+            const float yTop = std::min(scene.BoundsMax[1] - 0.5f, groundY + 12.5f);
+            if (yTop > yOrigin + 1.0f)
+            {
+                m_Header.GridOrigin[1] = yOrigin;
+                m_Header.CellSpacing[1] = std::max(1.0f, (yTop - yOrigin) / static_cast<float>(std::max(1u, ny - 1u)));
+            }
+        }
 
         m_Probes.resize(m_Header.ProbeCount);
 
-        const float cardinals[6][3] = {
+        constexpr float kInvSqrt3 = 0.57735026919f;
+        const float probeDirs[14][3] = {
             { 1.0f, 0.0f, 0.0f }, { -1.0f, 0.0f, 0.0f },
             { 0.0f, 1.0f, 0.0f }, { 0.0f, -1.0f, 0.0f },
-            { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -1.0f }
+            { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -1.0f },
+            { kInvSqrt3, kInvSqrt3, kInvSqrt3 }, { -kInvSqrt3, kInvSqrt3, kInvSqrt3 },
+            { kInvSqrt3, -kInvSqrt3, kInvSqrt3 }, { -kInvSqrt3, -kInvSqrt3, kInvSqrt3 },
+            { kInvSqrt3, kInvSqrt3, -kInvSqrt3 }, { -kInvSqrt3, kInvSqrt3, -kInvSqrt3 },
+            { kInvSqrt3, -kInvSqrt3, -kInvSqrt3 }, { -kInvSqrt3, -kInvSqrt3, -kInvSqrt3 }
+        };
+
+        auto classifyPosition = [&](const float pos[3], uint32_t& outBackHits, uint32_t& outFrontHits,
+            float& outMinEscDist, float outEscapeVec[3], float& outMinFrontDist, float outFrontNormal[3])
+        {
+            outBackHits = 0u;
+            outFrontHits = 0u;
+            outMinEscDist = 1e6f;
+            outMinFrontDist = 1e6f;
+            outEscapeVec[0] = outEscapeVec[1] = outEscapeVec[2] = 0.0f;
+            outFrontNormal[0] = 0.0f;
+            outFrontNormal[1] = 1.0f;
+            outFrontNormal[2] = 0.0f;
+
+            for (int k = 0; k < 14; ++k)
+            {
+                BvhRayHit hit;
+                if (ProxyBvhBuilder::IntersectRay4Wide(blas, pos, probeDirs[k], 0.001f, 4.0f, hit) &&
+                    hit.TriangleIndex < scene.Triangles.size())
+                {
+                    const Bvh4Triangle& tri = scene.Triangles[hit.TriangleIndex];
+                    const float dotN =
+                        probeDirs[k][0] * tri.Normal[0] +
+                        probeDirs[k][1] * tri.Normal[1] +
+                        probeDirs[k][2] * tri.Normal[2];
+                    if (dotN > 0.0f)
+                    {
+                        ++outBackHits;
+                        if (hit.T < outMinEscDist)
+                        {
+                            outMinEscDist = hit.T;
+                            outEscapeVec[0] = probeDirs[k][0];
+                            outEscapeVec[1] = probeDirs[k][1];
+                            outEscapeVec[2] = probeDirs[k][2];
+                        }
+                    }
+                    else
+                    {
+                        ++outFrontHits;
+                        if (hit.T < outMinFrontDist)
+                        {
+                            outMinFrontDist = hit.T;
+                            outFrontNormal[0] = tri.Normal[0];
+                            outFrontNormal[1] = tri.Normal[1];
+                            outFrontNormal[2] = tri.Normal[2];
+                        }
+                    }
+                }
+            }
         };
 
         for (uint32_t z = 0; z < nz; ++z)
@@ -93,43 +177,52 @@ namespace Renderer
                     probe.Position[2] = m_Header.GridOrigin[2] + z * m_Header.CellSpacing[2];
 
                     uint32_t backHits = 0u;
+                    uint32_t frontHits = 0u;
                     float escapeVec[3] = {};
+                    float frontNormal[3] = {};
                     float minEscDist = 1e6f;
+                    float minFrontDist = 1e6f;
+                    classifyPosition(probe.Position, backHits, frontHits, minEscDist, escapeVec, minFrontDist, frontNormal);
 
-                    for (int k = 0; k < 6; ++k)
+                    const uint32_t totalHits = backHits + frontHits;
+                    if ((backHits >= 5u || (backHits >= 3u && backHits * 2u >= totalHits)) && minEscDist < 3.5f)
                     {
-                        BvhRayHit hit;
-                        if (ProxyBvhBuilder::IntersectRay4Wide(blas, probe.Position, cardinals[k], 0.001f, 2.0f, hit) &&
-                            hit.TriangleIndex < scene.Triangles.size())
-                        {
-                            const Bvh4Triangle& tri = scene.Triangles[hit.TriangleIndex];
-                            const float dotN =
-                                cardinals[k][0] * tri.Normal[0] +
-                                cardinals[k][1] * tri.Normal[1] +
-                                cardinals[k][2] * tri.Normal[2];
-                            if (dotN > 0.0f)
-                            {
-                                ++backHits;
-                                if (hit.T < minEscDist)
-                                {
-                                    minEscDist = hit.T;
-                                    escapeVec[0] = cardinals[k][0];
-                                    escapeVec[1] = cardinals[k][1];
-                                    escapeVec[2] = cardinals[k][2];
-                                }
-                            }
-                        }
-                    }
-
-                    if (backHits >= 3u && minEscDist < 1.5f)
-                    {
-                        const float push = minEscDist + 0.15f;
+                        const float push = minEscDist + 0.45f;
                         probe.Position[0] += escapeVec[0] * push;
                         probe.Position[1] += escapeVec[1] * push;
                         probe.Position[2] += escapeVec[2] * push;
                         ++m_RelocatedCount;
+                        classifyPosition(probe.Position, backHits, frontHits, minEscDist, escapeVec, minFrontDist, frontNormal);
                     }
-                    probe.Validity = (backHits >= 5u) ? 0.25f : 1.0f;
+
+                    const uint32_t newTotal = backHits + frontHits;
+                    if (backHits >= 6u || (backHits >= 4u && backHits * 2u >= newTotal))
+                    {
+                        probe.Validity = 0.0f;
+                    }
+                    else
+                    {
+                        if (minFrontDist < 0.40f)
+                        {
+                            const float nudge = 0.45f - minFrontDist;
+                            probe.Position[0] += frontNormal[0] * nudge;
+                            probe.Position[1] += frontNormal[1] * nudge;
+                            probe.Position[2] += frontNormal[2] * nudge;
+                        }
+                        if (y == 0u)
+                        {
+                            const float rayOrigin[3] = { probe.Position[0], probe.Position[1] + 3.0f, probe.Position[2] };
+                            const float downDir[3] = { 0.0f, -1.0f, 0.0f };
+                            BvhRayHit groundHit;
+                            if (ProxyBvhBuilder::IntersectRay4Wide(blas, rayOrigin, downDir, 0.01f, 6.0f, groundHit) &&
+                                groundHit.TriangleIndex < scene.Triangles.size() &&
+                                scene.Triangles[groundHit.TriangleIndex].Normal[1] > 0.6f)
+                            {
+                                probe.Position[1] = (rayOrigin[1] - groundHit.T) + 1.0f;
+                            }
+                        }
+                        probe.Validity = (backHits >= 3u) ? 0.5f : 1.0f;
+                    }
                 }
             }
         }
@@ -191,6 +284,34 @@ namespace Renderer
 
             m_RayTracer->DispatchRayBatch(ctx, rayBatch, hits);
 
+            // Trace sun visibility shadow rays for all valid primary hits so interior/alley probes match VLM occlusion.
+            std::vector<BakerRay> shadowRays;
+            std::vector<uint32_t> shadowMap(rayBatch.size(), UINT32_MAX);
+            shadowRays.reserve(rayBatch.size());
+            for (size_t i = 0u; i < rayBatch.size(); ++i)
+            {
+                const BakerHit& hit = hits[i];
+                if (hit.TriangleIndex == UINT32_MAX || hit.TriangleIndex >= scene.Triangles.size())
+                    continue;
+                const Bvh4Triangle& tri = scene.Triangles[hit.TriangleIndex];
+                const BakerRay& ray = rayBatch[i];
+                BakerRay sr;
+                sr.Origin[0] = ray.Origin[0] + ray.Direction[0] * hit.T + tri.Normal[0] * 0.04f;
+                sr.Origin[1] = ray.Origin[1] + ray.Direction[1] * hit.T + tri.Normal[1] * 0.04f;
+                sr.Origin[2] = ray.Origin[2] + ray.Direction[2] * hit.T + tri.Normal[2] * 0.04f;
+                sr.TMin = 0.02f;
+                sr.Direction[0] = toSun[0];
+                sr.Direction[1] = toSun[1];
+                sr.Direction[2] = toSun[2];
+                sr.TMax = maxRayLen;
+                shadowMap[i] = static_cast<uint32_t>(shadowRays.size());
+                shadowRays.push_back(sr);
+            }
+
+            std::vector<BakerHit> shadowHits;
+            if (!shadowRays.empty())
+                m_RayTracer->DispatchRayBatch(ctx, shadowRays, shadowHits);
+
             const float weight = (4.0f * kPi) / static_cast<float>(spp);
             for (size_t localIdx = 0; localIdx < chunkProbes; ++localIdx)
             {
@@ -198,11 +319,14 @@ namespace Renderer
                 std::fill_n(probe.ShR, 9, 0.0f);
                 std::fill_n(probe.ShG, 9, 0.0f);
                 std::fill_n(probe.ShB, 9, 0.0f);
+                if (probe.Validity <= 0.01f)
+                    continue;
 
                 for (uint32_t s = 0; s < spp; ++s)
                 {
-                    const BakerRay& ray = rayBatch[localIdx * spp + s];
-                    const BakerHit& hit = hits[localIdx * spp + s];
+                    const size_t rayIdx = localIdx * spp + s;
+                    const BakerRay& ray = rayBatch[rayIdx];
+                    const BakerHit& hit = hits[rayIdx];
                     float rad[3] = {};
                     if (hit.TriangleIndex == UINT32_MAX)
                     {
@@ -216,9 +340,13 @@ namespace Renderer
                         const Bvh4Triangle& tri = scene.Triangles[hit.TriangleIndex];
                         const float nDotL = std::max(0.0f,
                             tri.Normal[0] * toSun[0] + tri.Normal[1] * toSun[1] + tri.Normal[2] * toSun[2]);
-                        rad[0] = tri.Emissive[0] + tri.Albedo[0] * (cfg.SunColor[0] * cfg.SunIntensity * nDotL * 0.25f + 0.15f * cfg.SkyIntensity);
-                        rad[1] = tri.Emissive[1] + tri.Albedo[1] * (cfg.SunColor[1] * cfg.SunIntensity * nDotL * 0.25f + 0.15f * cfg.SkyIntensity);
-                        rad[2] = tri.Emissive[2] + tri.Albedo[2] * (cfg.SunColor[2] * cfg.SunIntensity * nDotL * 0.25f + 0.15f * cfg.SkyIntensity);
+                        const uint32_t sIdx = shadowMap[rayIdx];
+                        const float sunVis = (sIdx != UINT32_MAX && sIdx < shadowHits.size() &&
+                            shadowHits[sIdx].TriangleIndex == UINT32_MAX) ? 1.0f : 0.0f;
+                        const float skyFactor = (0.5f + 0.5f * tri.Normal[1]) * cfg.SkyIntensity * 0.25f;
+                        rad[0] = std::min(tri.Emissive[0], 4.0f) + tri.Albedo[0] * (cfg.SunColor[0] * cfg.SunIntensity * nDotL * sunVis * 0.20f + skyFactor);
+                        rad[1] = std::min(tri.Emissive[1], 4.0f) + tri.Albedo[1] * (cfg.SunColor[1] * cfg.SunIntensity * nDotL * sunVis * 0.20f + skyFactor);
+                        rad[2] = std::min(tri.Emissive[2], 4.0f) + tri.Albedo[2] * (cfg.SunColor[2] * cfg.SunIntensity * nDotL * sunVis * 0.20f + skyFactor);
                     }
 
                     float basis[9];

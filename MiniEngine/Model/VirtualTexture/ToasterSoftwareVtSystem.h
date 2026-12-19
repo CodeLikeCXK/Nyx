@@ -38,10 +38,10 @@ namespace TextureStreaming
     class ToasterSoftwareVtSystem final : public IVtSystem
     {
     public:
-        static constexpr uint32_t kVlmPoolTilesX = 8u;
-        static constexpr uint32_t kVlmPoolTilesY = 4u;
-        static constexpr uint32_t kVlmPoolCapacity = kVlmPoolTilesX * kVlmPoolTilesY; // 32 lockstep tile pairs
-        static constexpr uint32_t kMaxUploadsPerFrame = 4u;
+        static constexpr uint32_t kVlmPoolTilesX = 16u;
+        static constexpr uint32_t kVlmPoolTilesY = 8u;
+        static constexpr uint32_t kVlmPoolCapacity = kVlmPoolTilesX * kVlmPoolTilesY; // 128 lockstep tile pairs (16 MiB)
+        static constexpr uint32_t kMaxUploadsPerFrame = 8u;
 
         ToasterSoftwareVtSystem() = default;
         ~ToasterSoftwareVtSystem() override { Shutdown(); }

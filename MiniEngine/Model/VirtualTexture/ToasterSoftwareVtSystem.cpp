@@ -388,20 +388,26 @@ namespace TextureStreaming
 
     uint32_t ToasterSoftwareVtSystem::AllocateOrEvictSlot()
     {
-        uint32_t bestIdx = 0u;
+        uint32_t bestIdx = UINT32_MAX;
         uint64_t oldestFrame = UINT64_MAX;
         for (uint32_t i = 0u; i < kVlmPoolCapacity; ++i)
         {
-            if (!m_PoolSlots[i].Occupied)
+            const VlmPoolSlot& s = m_PoolSlots[i];
+            if (!s.Occupied)
                 return i;
-            if (m_PoolSlots[i].LastUsedFrame < oldestFrame)
+            if (m_FrameCounter >= s.LastUsedFrame && (m_FrameCounter - s.LastUsedFrame) <= 4u)
+                continue;
+            if (s.LastUsedFrame < oldestFrame)
             {
-                oldestFrame = m_PoolSlots[i].LastUsedFrame;
+                oldestFrame = s.LastUsedFrame;
                 bestIdx = i;
             }
         }
 
-        // Evict oldest resident slot from page table.
+        if (bestIdx == UINT32_MAX)
+            return UINT32_MAX;
+
+        // Evict oldest inactive resident slot from page table.
         VlmPoolSlot& evicted = m_PoolSlots[bestIdx];
         SetPageTableEntry(evicted.Mip, evicted.TileX, evicted.TileY, 0u);
         evicted.Occupied = false;
@@ -441,6 +447,8 @@ namespace TextureStreaming
             const uint32_t* words = static_cast<const uint32_t*>(m_Feedback.ReadbackRing[s].Map());
             if (words != nullptr)
             {
+                if (m_PendingTileQueue.size() > kVlmPoolCapacity)
+                    m_PendingTileQueue.clear();
                 for (uint32_t w = 0u; w < maxValidWords; ++w)
                 {
                     uint32_t mask = words[w];
@@ -579,6 +587,8 @@ namespace TextureStreaming
                 }
 
                 const uint32_t slotIdx = AllocateOrEvictSlot();
+                if (slotIdx == UINT32_MAX)
+                    break;
                 VlmPoolSlot& slot = m_PoolSlots[slotIdx];
                 slot.Occupied = true;
                 slot.Mip = req.Mip;

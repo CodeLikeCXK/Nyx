@@ -39,19 +39,14 @@ namespace Renderer
         const ColorBuffer& GetVisBufferR32() const { return m_VisBufferR32; }
 
     private:
-        void SplitAlphaTestQueue(GraphicsContext& ctx, const FrameConstants& frame, uint32_t passIdx);
+        void SplitAlphaTestQueue(GraphicsContext& ctx);
 
         ColorBuffer m_VisBufferR32;
-        StructuredBuffer m_OpaqueCmdIndicesGpu;
-        StructuredBuffer m_AlphaCmdIndicesGpu;
-        IndirectArgsBuffer m_SplitDrawArgsGpu;
         GraphicsPSO m_OpaqueVsPsPSO{ L"VisRasterizer: Opaque VS/PS R32" };
         GraphicsPSO m_AlphaTestVsPsPSO{ L"VisRasterizer: AlphaTest VS/PS R32" };
-        ComputePSO m_SplitQueuePSO{ L"VisRasterizer: Split Opaque/AlphaTest Queue" };
         CommandSignature m_DrawIndirectSig;
         std::shared_ptr<Program> m_OpaqueProgram;
         std::shared_ptr<Program> m_AlphaTestProgram;
-        std::shared_ptr<Program> m_SplitQueueProgram;
         GpuBuffer* m_DrawArgsBuffer = nullptr;
         uint32_t m_MaxVisibleMeshlets = 512u * 1024u;
         bool m_Initialized = false;

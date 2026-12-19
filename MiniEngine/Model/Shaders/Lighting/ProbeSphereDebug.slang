@@ -56,6 +56,12 @@ ProbeSphereVsOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV
 
     const float3 sphereN = ComputeSpherePoint(slice + sOff, stack + tOff);
     const uint base = instanceId * 31u;
+    const float validity = g_Sh9ProbeGrid[base + 3u];
+    if (validity <= 0.01f)
+    {
+        output.Position = float4(2.0f, 2.0f, 2.0f, 1.0f);
+        return output;
+    }
     const float3 center = float3(
         g_Sh9ProbeGrid[base + 0u],
         g_Sh9ProbeGrid[base + 1u],
@@ -107,5 +113,5 @@ float4 pixelMain(ProbeSphereVsOutput input) : SV_TARGET0
     if (validity <= 0.01f)
         return float4(1.0f, 0.0f, 1.0f, 1.0f);
     const float3 n = normalize(input.WorldNormal);
-    return float4(EvaluateSh9IrradianceOverPi(input.ProbeIndex, n), 1.0f);
+    return float4(EvaluateSh9IrradianceOverPi(input.ProbeIndex, n) * 0.45f, 1.0f);
 }

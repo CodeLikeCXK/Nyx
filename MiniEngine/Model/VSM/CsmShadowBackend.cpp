@@ -162,21 +162,28 @@ namespace Renderer
             scissor.bottom = static_cast<LONG>(kCascadeSize - 1u);
             ctx.SetViewportAndScissor(vp, scissor);
 
-            ProgramBinder binder(*m_ShadowDepthProgram, ctx);
-            binder.SetRootSignature();
-            ctx.SetPipelineState(m_ShadowDepthPSO);
+            for (uint32_t part = 0u; part < 2u; ++part)
+            {
+                ProgramBinder binder(*m_ShadowDepthProgram, ctx);
+                binder.SetRootSignature();
+                ctx.SetPipelineState(m_ShadowDepthPSO);
 
-            ProgramVar cb = binder["g_VBufferVS"];
-            cb["ViewProjMatrix"].Set(m_CascadeMatrices[c]);
-            cb["CommandStartOffset"].Set(0u);
-            cb["MaxVisibleMeshlets"].Set(m_MaxVisibleMeshlets);
+                ProgramVar cb = binder["g_VBufferVS"];
+                cb["ViewProjMatrix"].Set(m_CascadeMatrices[c]);
+                cb["CommandStartOffset"].Set(part * 2u);
+                cb["MaxVisibleMeshlets"].Set(m_MaxVisibleMeshlets);
 
-            ProgramVar commonCb = binder["g_CommonResources"];
-            commonCb["BindlessResourcesBaseIndex"].Set(frame.BindlessResourcesBaseIndex);
-            commonCb["FrameIndexMod2"].Set(frame.FrameIndexMod2);
-            binder.Apply();
+                ProgramVar commonCb = binder["g_CommonResources"];
+                commonCb["BindlessResourcesBaseIndex"].Set(frame.BindlessResourcesBaseIndex);
+                commonCb["FrameIndexMod2"].Set(frame.FrameIndexMod2);
+                binder.Apply();
 
-            ctx.ExecuteIndirect(m_DrawIndirectSig, bfsCuller->GetDrawInstancedArgsBuffer(), 0u, 1u);
+                ctx.ExecuteIndirect(
+                    m_DrawIndirectSig,
+                    bfsCuller->GetDrawInstancedArgsBuffer(),
+                    part * sizeof(D3D12_DRAW_ARGUMENTS),
+                    1u);
+            }
         }
 
         ctx.TransitionResource(m_CascadeAtlas1024, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);

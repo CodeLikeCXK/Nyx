@@ -10,9 +10,6 @@ struct VBufferVsConstants
 };
 
 ConstantBuffer<VBufferVsConstants> g_VBufferVS;
-#ifndef DEPTH_ONLY
-StructuredBuffer<uint> g_CommandIndexList;
-#endif
 
 struct VBufferVsOutput
 {
@@ -29,7 +26,7 @@ struct VBufferVsOutput
 VBufferVsOutput MakeInvalidVsOutput()
 {
     VBufferVsOutput output;
-    output.Position = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    output.Position = float4(2.0f, 2.0f, 2.0f, 1.0f);
 #ifndef DEPTH_ONLY
     output.PackedVisId = 0xFFFFFFFFu;
 #endif
@@ -75,18 +72,29 @@ bool ShouldDiscardPixel(float2 uv0, uint packedMaterialInfo, bool isFrontFace)
 [shader("vertex")]
 VBufferVsOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 {
-#ifdef DEPTH_ONLY
-    const uint passBaseOffset = (g_VBufferVS.CommandStartOffset != 0u)
-        ? GetTaskQueueStateBufferSRV()[0].PassState[0].VisibleMeshletCount
-        : 0u;
+    const uint halfCap = g_VBufferVS.MaxVisibleMeshlets >> 1u;
+    uint passBaseOffset = 0u;
+    uint upperBound = halfCap;
+    if (g_VBufferVS.CommandStartOffset == 1u)
+    {
+        passBaseOffset = GetTaskQueueStateBufferSRV()[0].PassState[0].VisibleMeshletCount;
+        upperBound = halfCap;
+    }
+    else if (g_VBufferVS.CommandStartOffset == 2u)
+    {
+        passBaseOffset = halfCap;
+        upperBound = g_VBufferVS.MaxVisibleMeshlets;
+    }
+    else if (g_VBufferVS.CommandStartOffset == 3u)
+    {
+        passBaseOffset = halfCap + GetTaskQueueStateBufferSRV()[0].PassState[0].NodeCount;
+        upperBound = g_VBufferVS.MaxVisibleMeshlets;
+    }
     const uint commandIndex = passBaseOffset + instanceId;
-#else
-    const uint commandIndex = g_CommandIndexList[instanceId];
-#endif
     const uint triIndex = vertexId / 3u;
     const uint cornerIndex = vertexId % 3u;
 
-    if (commandIndex >= g_VBufferVS.MaxVisibleMeshlets)
+    if (commandIndex >= upperBound)
         return MakeInvalidVsOutput();
 
     const VisibleMeshletPayload payload = GetVisibleMeshletPayload(commandIndex);

@@ -299,6 +299,7 @@ bool SampleVlmSoftwareVt(
     const uint maxStreamMip = (g_VlmConstants.FirstTailMip > 0u) ? (g_VlmConstants.FirstTailMip - 1u) : 0u;
     const float desiredMipF = clamp(log2(max(dist, 1.0f) * 0.08f), 0.0f, float(maxStreamMip));
     const uint desiredMip = min(uint(desiredMipF), maxStreamMip);
+    const float mipFrac = saturate(desiredMipF - float(desiredMip));
 
     if (g_VlmConstants.SwVtActive != 0u && g_VlmConstants.FirstTailMip > 0u)
     {
@@ -309,16 +310,18 @@ bool SampleVlmSoftwareVt(
         // Emit 4x4 sparse GPU tile requests via InterlockedOr (INV-006 safe: bounded loop, SM 6.2 compatible).
         if ((dtId.x & 3u) == 0u && (dtId.y & 3u) == 0u)
         {
+            const bool reqNext = (mipFrac > 0.1f) && ((desiredMip + 1u) < g_VlmConstants.FirstTailMip) && (((dtId.x ^ dtId.y) & 4u) != 0u);
+            const uint reqMip = reqNext ? (desiredMip + 1u) : desiredMip;
             uint baseTile = 0u;
             [unroll]
             for (uint m = 0u; m < 6u; ++m)
             {
-                if (m >= desiredMip)
+                if (m >= reqMip)
                     break;
                 baseTile += max(1u, ptW0 >> m) * max(1u, ptH0 >> m);
             }
-            const uint reqW = max(1u, ptW0 >> desiredMip);
-            const uint reqH = max(1u, ptH0 >> desiredMip);
+            const uint reqW = max(1u, ptW0 >> reqMip);
+            const uint reqH = max(1u, ptH0 >> reqMip);
             const uint reqTx = min(uint(atlasUv.x * float(reqW)), reqW - 1u);
             const uint reqTy = min(uint(atlasUv.y * float(reqH)), reqH - 1u);
             const uint linearIdx = baseTile + reqTy * reqW + reqTx;
@@ -350,10 +353,56 @@ bool SampleVlmSoftwareVt(
 
                 const float2 poolUv = (float2(float(slotX), float(slotY)) + localTileUv) /
                     float2(float(max(g_VlmConstants.PhysPoolTilesX, 1u)), float(max(g_VlmConstants.PhysPoolTilesY, 1u)));
-                outIrradianceOverPi = max(GetVlmPhysPool0SRV().SampleLevel(linearSampler, poolUv, 0.0f).rgb, float3(0.0f));
-                const float4 l1 = GetVlmPhysPool1SRV().SampleLevel(linearSampler, poolUv, 0.0f);
-                outStaticSunVis = saturate(l1.a);
-                outDirGrad = normalize(l1.rgb * 2.0f - 1.0f);
+                float3 irr0 = max(GetVlmPhysPool0SRV().SampleLevel(linearSampler, poolUv, 0.0f).rgb, float3(0.0f));
+                const float4 l1_0 = GetVlmPhysPool1SRV().SampleLevel(linearSampler, poolUv, 0.0f);
+                float vis0 = saturate(l1_0.a);
+                float3 dir0 = normalize(l1_0.rgb * 2.0f - 1.0f);
+
+                // Smooth trilinear blend to adjacent coarser mip when available.
+                if (m == desiredMip && mipFrac > 0.01f)
+                {
+                    float3 irr1 = float3(0.0f);
+                    float vis1 = vis0;
+                    float3 dir1 = dir0;
+                    bool gotNext = false;
+                    const uint mNext = m + 1u;
+                    if (mNext < g_VlmConstants.FirstTailMip)
+                    {
+                        const uint nw = max(1u, ptW0 >> mNext);
+                        const uint nh = max(1u, ptH0 >> mNext);
+                        const uint ntx = min(uint(atlasUv.x * float(nw)), nw - 1u);
+                        const uint nty = min(uint(atlasUv.y * float(nh)), nh - 1u);
+                        const uint2 nextEntry = pageTable.Load(int3(int(ntx), int(nty), int(mNext)));
+                        if ((nextEntry.x & 0x8000u) != 0u)
+                        {
+                            const uint nSlotX = nextEntry.x & 0xFFu;
+                            const uint nSlotY = (nextEntry.x >> 8u) & 0x7Fu;
+                            float2 nLocalUv = saturate(atlasUv * float2(float(nw), float(nh)) - float2(float(ntx), float(nty)));
+                            nLocalUv = clamp(nLocalUv, float2(inset, inset), float2(1.0f - inset, 1.0f - inset));
+                            const float2 nPoolUv = (float2(float(nSlotX), float(nSlotY)) + nLocalUv) /
+                                float2(float(max(g_VlmConstants.PhysPoolTilesX, 1u)), float(max(g_VlmConstants.PhysPoolTilesY, 1u)));
+                            irr1 = max(GetVlmPhysPool0SRV().SampleLevel(linearSampler, nPoolUv, 0.0f).rgb, float3(0.0f));
+                            const float4 l1_1 = GetVlmPhysPool1SRV().SampleLevel(linearSampler, nPoolUv, 0.0f);
+                            vis1 = saturate(l1_1.a);
+                            dir1 = normalize(l1_1.rgb * 2.0f - 1.0f);
+                            gotNext = true;
+                        }
+                    }
+                    if (!gotNext)
+                    {
+                        irr1 = max(GetVlmLayer0SRV().SampleLevel(linearSampler, atlasUv, 0.0f).rgb, float3(0.0f));
+                        const float4 tail1 = GetVlmLayer1SRV().SampleLevel(linearSampler, atlasUv, 0.0f);
+                        vis1 = saturate(tail1.a);
+                        dir1 = normalize(tail1.rgb * 2.0f - 1.0f);
+                    }
+                    irr0 = lerp(irr0, irr1, mipFrac);
+                    vis0 = lerp(vis0, vis1, mipFrac);
+                    dir0 = normalize(lerp(dir0, dir1, mipFrac));
+                }
+
+                outIrradianceOverPi = irr0;
+                outStaticSunVis = vis0;
+                outDirGrad = dir0;
                 outResidentMip = m;
                 return true;
             }
@@ -425,11 +474,21 @@ float3 SampleSh9ProbeGrid(float3 posW, float3 n)
         if (pIdx >= g_ProbeGridConstants.ProbeCount)
             continue;
 
-        const float validity = g_Sh9ProbeGrid[pIdx * 31u + 3u];
+        const uint pBase = pIdx * 31u;
+        const float validity = g_Sh9ProbeGrid[pBase + 3u];
+        if (validity <= 0.01f)
+            continue;
+        const float3 probePos = float3(
+            g_Sh9ProbeGrid[pBase + 0u],
+            g_Sh9ProbeGrid[pBase + 1u],
+            g_Sh9ProbeGrid[pBase + 2u]);
+        const float3 toProbe = probePos - posW;
+        const float distP = length(toProbe);
+        const float hemi = (distP > 1e-4f) ? saturate(dot(toProbe / distP, n) * 0.5f + 0.5f) : 1.0f;
         const float wx = ((corner & 1u) != 0u) ? fracCoord.x : (1.0f - fracCoord.x);
         const float wy = ((corner & 2u) != 0u) ? fracCoord.y : (1.0f - fracCoord.y);
         const float wz = ((corner & 4u) != 0u) ? fracCoord.z : (1.0f - fracCoord.z);
-        const float w = (wx * wy * wz) * max(validity, 0.05f);
+        const float w = (wx * wy * wz) * validity * max(hemi * hemi, 0.05f);
 
         sumIrr += EvaluateSh9IrradianceOverPi(pIdx, n) * w;
         sumWeight += w;

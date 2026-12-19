@@ -597,7 +597,7 @@ public:
         Renderer::ProbeBakeConfig cfg;
         const uint32_t gDim = std::max(2u, opts.ProbeGridDim);
         cfg.GridDim[0] = gDim;
-        cfg.GridDim[1] = std::max(2u, gDim / 2u);
+        cfg.GridDim[1] = std::clamp(gDim / 3u, 2u, 6u);
         cfg.GridDim[2] = gDim;
         cfg.SamplesPerProbe = std::max(16u, opts.SamplesPerTexel);
         ComputeSunDirection(opts.SunAzimuthDeg, opts.SunElevationDeg, cfg.SunDirection);
@@ -761,21 +761,9 @@ public:
             d->AddRootBufferSRV("g_TaskQueueStateSRV");
             d->AddRootBufferUAV("g_DrawInstancedArgsUAV");
         }
-        {
-            ProgramDesc* d = addCompute("BfsDagCull SplitVisibleQueue", "VirtualGeometry/BfsDagCull.slang", "splitVisibleQueueMain", ProgramUtils::BindlessMode::ResourceHeap);
-            d->AddRootBufferSRV("g_TaskQueueStateSRV");
-            d->AddRootBufferUAV("g_OpaqueCmdIndicesUAV");
-            d->AddRootBufferUAV("g_AlphaCmdIndicesUAV");
-            d->AddRootBufferUAV("g_SplitDrawArgsUAV");
-        }
-
-        {
-            ProgramDesc* d = addGraphics("VBufferVS Opaque", "VirtualGeometry/VBufferVS.slang", "vertexMain", "pixelMain", ProgramUtils::BindlessMode::ResourceAndSamplerHeap);
-            d->AddRootBufferSRV("g_CommandIndexList");
-        }
+        addGraphics("VBufferVS Opaque", "VirtualGeometry/VBufferVS.slang", "vertexMain", "pixelMain", ProgramUtils::BindlessMode::ResourceAndSamplerHeap);
         {
             ProgramDesc* d = addGraphics("VBufferVS AlphaTest", "VirtualGeometry/VBufferVS.slang", "vertexMain", "pixelMain", ProgramUtils::BindlessMode::ResourceAndSamplerHeap);
-            d->AddRootBufferSRV("g_CommandIndexList");
             d->AddDefine("ALPHA_TEST", "1");
         }
         {

@@ -35,7 +35,7 @@ namespace Renderer
         m_MaxVisibleMeshlets = m_Budget.MaxVisibleMeshlets;
 
         m_LevelDispatchArgsGpu.Create(L"BfsDagCull: DispatchArgs", 2u, sizeof(D3D12_DISPATCH_ARGUMENTS));
-        m_DrawInstancedArgsGpu.Create(L"BfsDagCull: DrawInstancedArgs", 1u, sizeof(D3D12_DRAW_ARGUMENTS));
+        m_DrawInstancedArgsGpu.Create(L"BfsDagCull: DrawInstancedArgs", 2u, sizeof(D3D12_DRAW_ARGUMENTS));
 
         const std::string shaderPath = Renderer::GetModelShaderPath("VirtualGeometry/BfsDagCull.slang");
 

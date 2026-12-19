@@ -25,9 +25,6 @@ RWStructuredBuffer<VisibleMeshletPayload> g_VisibleMeshletUAV;
 
 StructuredBuffer<QueueState> g_TaskQueueStateSRV;
 RWByteAddressBuffer g_DrawInstancedArgsUAV;
-RWStructuredBuffer<uint> g_OpaqueCmdIndicesUAV;
-RWStructuredBuffer<uint> g_AlphaCmdIndicesUAV;
-RWByteAddressBuffer g_SplitDrawArgsUAV;
 
 [shader("compute")]
 [numthreads(1, 1, 1)]
@@ -137,9 +134,13 @@ void bfsCullMeshletsMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     const uint candidateCount = min(
         g_TaskQueueStateUAV[0].PassState[passIdx].CandidateMeshletWriteOffset,
         g_BfsDagCull.MaxCandidateMeshlets);
+    const uint halfCap = g_BfsDagCull.MaxVisibleMeshlets >> 1u;
     const uint passVisibleBase = (passIdx == 1u)
         ? g_TaskQueueStateUAV[0].PassState[0].VisibleMeshletCount
         : 0u;
+    const uint passAlphaBase = halfCap + ((passIdx == 1u)
+        ? g_TaskQueueStateUAV[0].PassState[0].NodeCount
+        : 0u);
     const StructuredBuffer<GroupDataLocation> groupDataLocationSRV = GetGroupDataLocationBufferSRV();
     const uint totalThreads = 64u * DAG_CULL_GROUP_SIZE;
 
@@ -156,6 +157,7 @@ void bfsCullMeshletsMain(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         const InstanceConstant inst = LoadInstanceConstant(item.x);
         const MeshConstant mesh = LoadMeshConstant(inst.MeshBufferIdx);
+        const bool isWorldFlipped = determinant((float3x3)mesh.WorldMatrix) < 0.0f;
 
         ByteAddressBuffer chunkBuf = GetGeometryChunksBufferSRV(loc.ChunkIndex);
         const GroupHeader groupHdr = chunkBuf.Load<GroupHeader>(loc.ByteOffset);
@@ -165,7 +167,8 @@ void bfsCullMeshletsMain(uint3 dispatchThreadId : SV_DispatchThreadID)
         {
             const MeshletHeader meshletHeader = chunkBuf.Load<MeshletHeader>(
                 loc.ByteOffset + sizeof(GroupHeader) + m * sizeof(MeshletHeader));
-            if ((meshletHeader.GetPSOFlags() & PSO_ALPHA_BLEND) != 0u)
+            const uint psoFlags = meshletHeader.GetPSOFlags();
+            if ((psoFlags & PSO_ALPHA_BLEND) != 0u)
                 continue;
 
             float4 clipMin;
@@ -204,15 +207,32 @@ void bfsCullMeshletsMain(uint3 dispatchThreadId : SV_DispatchThreadID)
             if (!bMeshletVisible)
                 continue;
 
-            uint visIdx = 0u;
-            InterlockedAdd(g_TaskQueueStateUAV[0].PassState[passIdx].VisibleMeshletCount, 1u, visIdx);
-            const uint dstVis = passVisibleBase + visIdx;
-            if (dstVis < g_BfsDagCull.MaxVisibleMeshlets)
+            const bool isSpecial = ((psoFlags & (PSO_ALPHA_TEST | PSO_TWO_SIDED)) != 0u) || isWorldFlipped;
+            if (!isSpecial)
             {
-                VisibleMeshletPayload payload;
-                payload.InstanceIndex = item.x;
-                payload.PackedData = payload.PackData(groupIndex, m);
-                g_VisibleMeshletUAV[dstVis] = payload;
+                uint visIdx = 0u;
+                InterlockedAdd(g_TaskQueueStateUAV[0].PassState[passIdx].VisibleMeshletCount, 1u, visIdx);
+                const uint dstVis = passVisibleBase + visIdx;
+                if (dstVis < halfCap)
+                {
+                    VisibleMeshletPayload payload;
+                    payload.InstanceIndex = item.x;
+                    payload.PackedData = payload.PackData(groupIndex, m);
+                    g_VisibleMeshletUAV[dstVis] = payload;
+                }
+            }
+            else
+            {
+                uint alphaIdx = 0u;
+                InterlockedAdd(g_TaskQueueStateUAV[0].PassState[passIdx].NodeCount, 1u, alphaIdx);
+                const uint dstVis = passAlphaBase + alphaIdx;
+                if (dstVis < g_BfsDagCull.MaxVisibleMeshlets)
+                {
+                    VisibleMeshletPayload payload;
+                    payload.InstanceIndex = item.x;
+                    payload.PackedData = payload.PackData(groupIndex, m);
+                    g_VisibleMeshletUAV[dstVis] = payload;
+                }
             }
         }
     }
@@ -222,87 +242,41 @@ void bfsCullMeshletsMain(uint3 dispatchThreadId : SV_DispatchThreadID)
 [numthreads(1, 1, 1)]
 void buildDrawInstancedArgsMain()
 {
-    uint requestedCount = 0u;
+    const uint halfCap = g_BfsDagCull.MaxVisibleMeshlets >> 1u;
+    const uint opaque0 = g_TaskQueueStateSRV[0].PassState[0].VisibleMeshletCount;
+    const uint opaque1 = g_TaskQueueStateSRV[0].PassState[1].VisibleMeshletCount;
+    const uint alpha0 = g_TaskQueueStateSRV[0].PassState[0].NodeCount;
+    const uint alpha1 = g_TaskQueueStateSRV[0].PassState[1].NodeCount;
+
+    uint reqOpaque = 0u;
+    uint reqAlpha = 0u;
+    uint baseOpaque = 0u;
+    uint baseAlpha = 0u;
     if (g_BfsDagCull.PassIndex == 0u)
     {
-        requestedCount = g_TaskQueueStateSRV[0].PassState[0].VisibleMeshletCount;
+        reqOpaque = opaque0;
+        reqAlpha = alpha0;
     }
     else if (g_BfsDagCull.PassIndex == 1u)
     {
-        requestedCount = g_TaskQueueStateSRV[0].PassState[1].VisibleMeshletCount;
+        reqOpaque = opaque1;
+        reqAlpha = alpha1;
+        baseOpaque = opaque0;
+        baseAlpha = alpha0;
     }
     else
     {
-        requestedCount = g_TaskQueueStateSRV[0].PassState[0].VisibleMeshletCount +
-                         g_TaskQueueStateSRV[0].PassState[1].VisibleMeshletCount;
+        reqOpaque = opaque0 + opaque1;
+        reqAlpha = alpha0 + alpha1;
     }
 
-    const uint pass0Count = (g_BfsDagCull.PassIndex == 1u)
-        ? g_TaskQueueStateSRV[0].PassState[0].VisibleMeshletCount
-        : 0u;
-    const uint remainingCap = (g_BfsDagCull.MaxVisibleMeshlets > pass0Count)
-        ? (g_BfsDagCull.MaxVisibleMeshlets - pass0Count)
-        : 0u;
-    const uint visibleCount = min(requestedCount, remainingCap);
+    const uint remOpaque = (halfCap > baseOpaque) ? (halfCap - baseOpaque) : 0u;
+    const uint remAlpha = (halfCap > baseAlpha) ? (halfCap - baseAlpha) : 0u;
+    const uint opaqueVisibleCount = min(reqOpaque, remOpaque);
+    const uint alphaVisibleCount = min(reqAlpha, remAlpha);
 
-    // DrawInstanced args: VertexCountPerInstance (128 * 3 verts/meshlet), InstanceCount (visible meshlets), StartVertex, StartInstance
-    g_DrawInstancedArgsUAV.Store4(0u, uint4(MESHLET_MAX_TRIANGLES * 3u, visibleCount, 0u, 0u));
-}
-
-[shader("compute")]
-[numthreads(DAG_CULL_GROUP_SIZE, 1, 1)]
-void splitVisibleQueueMain(uint3 dispatchThreadId : SV_DispatchThreadID)
-{
-    const uint passIdx = min(g_BfsDagCull.PassIndex, 1u);
-    const uint maxVis = g_BfsDagCull.MaxVisibleMeshlets;
-    const uint pass0Count = g_TaskQueueStateSRV[0].PassState[0].VisibleMeshletCount;
-    const uint passBase = (passIdx == 1u) ? pass0Count : 0u;
-    const uint remainingCap = (maxVis > passBase) ? (maxVis - passBase) : 0u;
-    const uint passCount = min(g_TaskQueueStateSRV[0].PassState[passIdx].VisibleMeshletCount, remainingCap);
-
-    if (dispatchThreadId.x == 0u)
-    {
-        const uint vertsPerInst = MESHLET_MAX_TRIANGLES * 3u;
-        g_SplitDrawArgsUAV.Store(0u, vertsPerInst);
-        g_SplitDrawArgsUAV.Store(16u, vertsPerInst);
-    }
-
-    if (passCount == 0u)
-        return;
-
-    const StructuredBuffer<GroupDataLocation> groupDataLocationSRV = GetGroupDataLocationBufferSRV();
-    const uint totalThreads = 64u * DAG_CULL_GROUP_SIZE;
-    for (uint i = dispatchThreadId.x; i < passCount; i += totalThreads)
-    {
-        const uint cmdIdx = passBase + i;
-        const VisibleMeshletPayload payload = GetVisibleMeshletPayload(cmdIdx);
-        const GroupDataLocation loc = groupDataLocationSRV[payload.GetGroupIndex()];
-        if (loc.ChunkIndex == INVALID_CHUNK_INDEX)
-            continue;
-
-        const InstanceConstant inst = LoadInstanceConstant(payload.InstanceIndex);
-        const MeshConstant mesh = LoadMeshConstant(inst.MeshBufferIdx);
-        ByteAddressBuffer chunkBuf = GetGeometryChunksBufferSRV(loc.ChunkIndex);
-        const MeshletHeader meshletHeader = chunkBuf.Load<MeshletHeader>(
-            loc.ByteOffset + sizeof(GroupHeader) + payload.GetMeshletIndex() * sizeof(MeshletHeader));
-
-        const uint psoFlags = meshletHeader.GetPSOFlags();
-        const bool isSpecial =
-            ((psoFlags & (PSO_ALPHA_TEST | PSO_TWO_SIDED)) != 0u) ||
-            (determinant((float3x3)mesh.WorldMatrix) < 0.0f);
-
-        uint dst = 0u;
-        if (!isSpecial)
-        {
-            g_SplitDrawArgsUAV.InterlockedAdd(4u, 1u, dst);
-            if (dst < maxVis)
-                g_OpaqueCmdIndicesUAV[dst] = cmdIdx;
-        }
-        else
-        {
-            g_SplitDrawArgsUAV.InterlockedAdd(20u, 1u, dst);
-            if (dst < maxVis)
-                g_AlphaCmdIndicesUAV[dst] = cmdIdx;
-        }
-    }
+    // Slot 0: Opaque single-sided unflipped [0 .. halfCap).
+    // Slot 1: AlphaTest / TwoSided / mirrored [halfCap .. MaxVisibleMeshlets).
+    g_DrawInstancedArgsUAV.Store4(0u, uint4(MESHLET_MAX_TRIANGLES * 3u, opaqueVisibleCount, 0u, 0u));
+    g_DrawInstancedArgsUAV.Store4(16u, uint4(MESHLET_MAX_TRIANGLES * 3u, alphaVisibleCount, 0u, 0u));
 }
