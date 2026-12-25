@@ -43,6 +43,53 @@ namespace Renderer
             v[1] *= inv;
             v[2] *= inv;
         }
+
+        uint32_t HashWangProbe(uint32_t s)
+        {
+            s = (s ^ 61u) ^ (s >> 16u);
+            s *= 9u;
+            s = s ^ (s >> 4u);
+            s *= 0x27d4eb2du;
+            s = s ^ (s >> 15u);
+            return s;
+        }
+
+        float Rand01Probe(uint32_t& state)
+        {
+            state = HashWangProbe(state + 0x9e3779b9u);
+            return static_cast<float>(state & 0x00FFFFFFu) / static_cast<float>(0x01000000u);
+        }
+
+        void BuildBasisProbe(const float n[3], float t[3], float b[3])
+        {
+            const float up[3] = {
+                std::fabs(n[1]) < 0.99f ? 0.0f : 1.0f,
+                std::fabs(n[1]) < 0.99f ? 1.0f : 0.0f,
+                0.0f
+            };
+            t[0] = up[1] * n[2] - up[2] * n[1];
+            t[1] = up[2] * n[0] - up[0] * n[2];
+            t[2] = up[0] * n[1] - up[1] * n[0];
+            NormalizeVec3(t);
+            b[0] = n[1] * t[2] - n[2] * t[1];
+            b[1] = n[2] * t[0] - n[0] * t[2];
+            b[2] = n[0] * t[1] - n[1] * t[0];
+        }
+
+        void SampleCosineHemisphereProbe(const float n[3], float u1, float u2, float outDir[3])
+        {
+            const float r = std::sqrt(std::max(0.0f, u1));
+            const float phi = 2.0f * kPi * u2;
+            const float lx = r * std::cos(phi);
+            const float ly = r * std::sin(phi);
+            const float lz = std::sqrt(std::max(0.0f, 1.0f - u1));
+            float t[3], b[3];
+            BuildBasisProbe(n, t, b);
+            outDir[0] = lx * t[0] + ly * b[0] + lz * n[0];
+            outDir[1] = lx * t[1] + ly * b[1] + lz * n[1];
+            outDir[2] = lx * t[2] + ly * b[2] + lz * n[2];
+            NormalizeVec3(outDir);
+        }
     }
 
     void PathTracedProbeBaker::RelocateTrappedProbes(
@@ -52,32 +99,39 @@ namespace Renderer
     {
         m_RelocatedCount = 0u;
         m_Probes.clear();
+        m_Volumes.clear();
 
-        const uint32_t nx = std::max(1u, cfg.GridDim[0]);
-        const uint32_t ny = std::max(1u, cfg.GridDim[1]);
-        const uint32_t nz = std::max(1u, cfg.GridDim[2]);
+        // Build primary Volume 0 (tight 5%-95% percentile X/Z bounds for large scenes).
+        const uint32_t nx0 = std::max(1u, cfg.GridDim[0]);
+        const uint32_t ny0 = std::max(1u, cfg.GridDim[1]);
+        const uint32_t nz0 = std::max(1u, cfg.GridDim[2]);
 
-        m_Header = {};
-        m_Header.Magic = kProbeArchiveMagic;
-        m_Header.Version = kProbeArchiveVersion;
-        m_Header.GridDim[0] = nx;
-        m_Header.GridDim[1] = ny;
-        m_Header.GridDim[2] = nz;
-        m_Header.ProbeCount = nx * ny * nz;
-
-        // Estimate walkable vertical band from upward-facing triangles so probes concentrate near streets/interiors.
         std::vector<float> floorYs;
-        floorYs.reserve(std::min<size_t>(scene.Triangles.size(), 65536u));
-        const size_t triStride = std::max<size_t>(1u, scene.Triangles.size() / 65536u);
+        std::vector<float> centXs;
+        std::vector<float> centZs;
+        const size_t sampleCap = 65536u;
+        floorYs.reserve(std::min<size_t>(scene.Triangles.size(), sampleCap));
+        const bool useTight = cfg.TightPercentilePrimaryBounds && scene.Triangles.size() > 10000u;
+        if (useTight)
+        {
+            centXs.reserve(std::min<size_t>(scene.Triangles.size(), sampleCap));
+            centZs.reserve(std::min<size_t>(scene.Triangles.size(), sampleCap));
+        }
+
+        const size_t triStride = std::max<size_t>(1u, scene.Triangles.size() / sampleCap);
         for (size_t i = 0u; i < scene.Triangles.size(); i += triStride)
         {
             const Bvh4Triangle& tri = scene.Triangles[i];
+            const float cy = (tri.V0[1] + tri.V1[1] + tri.V2[1]) / 3.0f;
             if (tri.Normal[1] > 0.7f)
-            {
-                const float cy = (tri.V0[1] + tri.V1[1] + tri.V2[1]) / 3.0f;
                 floorYs.push_back(cy);
+            if (useTight)
+            {
+                centXs.push_back((tri.V0[0] + tri.V1[0] + tri.V2[0]) / 3.0f);
+                centZs.push_back((tri.V0[2] + tri.V1[2] + tri.V2[2]) / 3.0f);
             }
         }
+
         float groundY = scene.BoundsMin[1];
         if (!floorYs.empty())
         {
@@ -85,24 +139,49 @@ namespace Renderer
             groundY = floorYs[floorYs.size() * 15u / 100u];
         }
 
+        ProbeVolumeSpec primarySpec = {};
+        primarySpec.GridDim[0] = nx0;
+        primarySpec.GridDim[1] = ny0;
+        primarySpec.GridDim[2] = nz0;
+        primarySpec.Priority = 0.0f;
         for (int a = 0; a < 3; ++a)
         {
             const float span = std::max(1.0f, scene.BoundsMax[a] - scene.BoundsMin[a]);
-            m_Header.GridOrigin[a] = scene.BoundsMin[a] + 0.05f * span;
-            m_Header.CellSpacing[a] = (span * 0.90f) / static_cast<float>(std::max(1u, cfg.GridDim[a] - 1u));
+            primarySpec.BoundsMin[a] = scene.BoundsMin[a] + 0.05f * span;
+            primarySpec.BoundsMax[a] = scene.BoundsMax[a] - 0.05f * span;
+        }
+        if (useTight && centXs.size() >= 100u)
+        {
+            std::sort(centXs.begin(), centXs.end());
+            std::sort(centZs.begin(), centZs.end());
+            const size_t lo = centXs.size() * 5u / 100u;
+            const size_t hi = centXs.size() * 95u / 100u;
+            primarySpec.BoundsMin[0] = std::max(scene.BoundsMin[0], centXs[lo] - 2.0f);
+            primarySpec.BoundsMax[0] = std::min(scene.BoundsMax[0], centXs[hi] + 2.0f);
+            primarySpec.BoundsMin[2] = std::max(scene.BoundsMin[2], centZs[lo] - 2.0f);
+            primarySpec.BoundsMax[2] = std::min(scene.BoundsMax[2], centZs[hi] + 2.0f);
         }
         if (scene.BoundsMax[1] - scene.BoundsMin[1] > 14.0f)
         {
             const float yOrigin = std::max(scene.BoundsMin[1] + 0.5f, groundY + 0.75f);
-            const float yTop = std::min(scene.BoundsMax[1] - 0.5f, groundY + 12.5f);
+            const float yTop = std::min(scene.BoundsMax[1] - 0.5f, groundY + 20.0f);
             if (yTop > yOrigin + 1.0f)
             {
-                m_Header.GridOrigin[1] = yOrigin;
-                m_Header.CellSpacing[1] = std::max(1.0f, (yTop - yOrigin) / static_cast<float>(std::max(1u, ny - 1u)));
+                primarySpec.BoundsMin[1] = yOrigin;
+                primarySpec.BoundsMax[1] = yTop;
             }
         }
 
-        m_Probes.resize(m_Header.ProbeCount);
+        std::vector<ProbeVolumeSpec> allSpecs;
+        allSpecs.reserve(std::min<size_t>(1u + cfg.ExtraVolumes.size(), kMaxProbeVolumes));
+        allSpecs.push_back(primarySpec);
+        for (size_t i = 0; i < cfg.ExtraVolumes.size() && allSpecs.size() < kMaxProbeVolumes; ++i)
+        {
+            ProbeVolumeSpec extra = cfg.ExtraVolumes[i];
+            if (extra.Priority <= 0.0f)
+                extra.Priority = 1.0f + static_cast<float>(i);
+            allSpecs.push_back(extra);
+        }
 
         constexpr float kInvSqrt3 = 0.57735026919f;
         const float probeDirs[14][3] = {
@@ -164,67 +243,109 @@ namespace Renderer
             }
         };
 
-        for (uint32_t z = 0; z < nz; ++z)
+        for (size_t volIdx = 0; volIdx < allSpecs.size(); ++volIdx)
         {
-            for (uint32_t y = 0; y < ny; ++y)
+            const ProbeVolumeSpec& spec = allSpecs[volIdx];
+            const uint32_t nx = std::max(1u, spec.GridDim[0]);
+            const uint32_t ny = std::max(1u, spec.GridDim[1]);
+            const uint32_t nz = std::max(1u, spec.GridDim[2]);
+
+            ProbeVolumeDesc desc = {};
+            desc.ProbeOffset = static_cast<uint32_t>(m_Probes.size());
+            desc.ProbeCount = nx * ny * nz;
+            desc.GridDim[0] = nx;
+            desc.GridDim[1] = ny;
+            desc.GridDim[2] = nz;
+            desc.Priority = spec.Priority;
+            for (int a = 0; a < 3; ++a)
             {
-                for (uint32_t x = 0; x < nx; ++x)
+                const float span = std::max(0.5f, spec.BoundsMax[a] - spec.BoundsMin[a]);
+                desc.GridOrigin[a] = spec.BoundsMin[a];
+                desc.CellSpacing[a] = span / static_cast<float>(std::max(1u, desc.GridDim[a] - 1u));
+            }
+            const float minSpacing = std::min({ desc.CellSpacing[0], desc.CellSpacing[1], desc.CellSpacing[2] });
+            const bool isExtraVol = (volIdx > 0u);
+            const float maxEscPush = isExtraVol ? std::min(1.5f, 0.35f * minSpacing) : 4.0f;
+
+            const size_t baseIdx = m_Probes.size();
+            m_Probes.resize(baseIdx + desc.ProbeCount);
+
+            for (uint32_t z = 0; z < nz; ++z)
+            {
+                for (uint32_t y = 0; y < ny; ++y)
                 {
-                    const size_t idx = (static_cast<size_t>(z) * ny + y) * nx + x;
-                    Sh9ProbeRecord& probe = m_Probes[idx];
-                    probe.Position[0] = m_Header.GridOrigin[0] + x * m_Header.CellSpacing[0];
-                    probe.Position[1] = m_Header.GridOrigin[1] + y * m_Header.CellSpacing[1];
-                    probe.Position[2] = m_Header.GridOrigin[2] + z * m_Header.CellSpacing[2];
-
-                    uint32_t backHits = 0u;
-                    uint32_t frontHits = 0u;
-                    float escapeVec[3] = {};
-                    float frontNormal[3] = {};
-                    float minEscDist = 1e6f;
-                    float minFrontDist = 1e6f;
-                    classifyPosition(probe.Position, backHits, frontHits, minEscDist, escapeVec, minFrontDist, frontNormal);
-
-                    const uint32_t totalHits = backHits + frontHits;
-                    if ((backHits >= 5u || (backHits >= 3u && backHits * 2u >= totalHits)) && minEscDist < 3.5f)
+                    for (uint32_t x = 0; x < nx; ++x)
                     {
-                        const float push = minEscDist + 0.45f;
-                        probe.Position[0] += escapeVec[0] * push;
-                        probe.Position[1] += escapeVec[1] * push;
-                        probe.Position[2] += escapeVec[2] * push;
-                        ++m_RelocatedCount;
+                        const size_t idx = baseIdx + (static_cast<size_t>(z) * ny + y) * nx + x;
+                        Sh9ProbeRecord& probe = m_Probes[idx];
+                        probe.Position[0] = desc.GridOrigin[0] + x * desc.CellSpacing[0];
+                        probe.Position[1] = desc.GridOrigin[1] + y * desc.CellSpacing[1];
+                        probe.Position[2] = desc.GridOrigin[2] + z * desc.CellSpacing[2];
+                        probe.SunVisibility = 1.0f;
+
+                        uint32_t backHits = 0u;
+                        uint32_t frontHits = 0u;
+                        float escapeVec[3] = {};
+                        float frontNormal[3] = {};
+                        float minEscDist = 1e6f;
+                        float minFrontDist = 1e6f;
                         classifyPosition(probe.Position, backHits, frontHits, minEscDist, escapeVec, minFrontDist, frontNormal);
-                    }
 
-                    const uint32_t newTotal = backHits + frontHits;
-                    if (backHits >= 6u || (backHits >= 4u && backHits * 2u >= newTotal))
-                    {
-                        probe.Validity = 0.0f;
-                    }
-                    else
-                    {
-                        if (minFrontDist < 0.40f)
+                        const uint32_t totalHits = backHits + frontHits;
+                        if ((backHits >= 5u || (backHits >= 3u && backHits * 2u >= totalHits)) && minEscDist < maxEscPush)
                         {
-                            const float nudge = 0.45f - minFrontDist;
-                            probe.Position[0] += frontNormal[0] * nudge;
-                            probe.Position[1] += frontNormal[1] * nudge;
-                            probe.Position[2] += frontNormal[2] * nudge;
+                            const float push = std::min(minEscDist + 0.45f, maxEscPush);
+                            probe.Position[0] += escapeVec[0] * push;
+                            probe.Position[1] += escapeVec[1] * push;
+                            probe.Position[2] += escapeVec[2] * push;
+                            ++m_RelocatedCount;
+                            classifyPosition(probe.Position, backHits, frontHits, minEscDist, escapeVec, minFrontDist, frontNormal);
                         }
-                        if (y == 0u)
+
+                        const uint32_t newTotal = backHits + frontHits;
+                        if (backHits >= 6u || (backHits >= 4u && backHits * 2u >= newTotal))
                         {
-                            const float rayOrigin[3] = { probe.Position[0], probe.Position[1] + 3.0f, probe.Position[2] };
-                            const float downDir[3] = { 0.0f, -1.0f, 0.0f };
-                            BvhRayHit groundHit;
-                            if (ProxyBvhBuilder::IntersectRay4Wide(blas, rayOrigin, downDir, 0.01f, 6.0f, groundHit) &&
-                                groundHit.TriangleIndex < scene.Triangles.size() &&
-                                scene.Triangles[groundHit.TriangleIndex].Normal[1] > 0.6f)
+                            probe.Validity = 0.0f;
+                        }
+                        else
+                        {
+                            if (minFrontDist < 0.40f)
                             {
-                                probe.Position[1] = (rayOrigin[1] - groundHit.T) + 1.0f;
+                                const float nudge = std::min(0.45f - minFrontDist, isExtraVol ? 0.35f : 0.45f);
+                                probe.Position[0] += frontNormal[0] * nudge;
+                                probe.Position[1] += frontNormal[1] * nudge;
+                                probe.Position[2] += frontNormal[2] * nudge;
                             }
+                            if (!isExtraVol && y == 0u)
+                            {
+                                const float rayOrigin[3] = { probe.Position[0], probe.Position[1] + 3.0f, probe.Position[2] };
+                                const float downDir[3] = { 0.0f, -1.0f, 0.0f };
+                                BvhRayHit groundHit;
+                                if (ProxyBvhBuilder::IntersectRay4Wide(blas, rayOrigin, downDir, 0.01f, 6.0f, groundHit) &&
+                                    groundHit.TriangleIndex < scene.Triangles.size() &&
+                                    scene.Triangles[groundHit.TriangleIndex].Normal[1] > 0.6f)
+                                {
+                                    probe.Position[1] = (rayOrigin[1] - groundHit.T) + 1.0f;
+                                }
+                            }
+                            probe.Validity = (backHits >= 3u) ? 0.5f : 1.0f;
                         }
-                        probe.Validity = (backHits >= 3u) ? 0.5f : 1.0f;
                     }
                 }
             }
+
+            m_Volumes.push_back(desc);
+        }
+
+        m_Header = {};
+        m_Header.Magic = kProbeArchiveMagic;
+        m_Header.Version = kProbeArchiveVersion;
+        m_Header.ProbeCount = static_cast<uint32_t>(m_Probes.size());
+        if (!m_Volumes.empty())
+        {
+            std::copy_n(m_Volumes[0].GridDim, 3, m_Header.GridDim);
+            std::copy_n(m_Volumes[0].GridOrigin, 3, m_Header.GridOrigin);
+            std::copy_n(m_Volumes[0].CellSpacing, 3, m_Header.CellSpacing);
         }
     }
 
@@ -243,11 +364,14 @@ namespace Renderer
         const uint32_t spp = std::max(8u, cfg.SamplesPerProbe);
         const float goldenAngle = kPi * (3.0f - std::sqrt(5.0f));
         const float maxRayLen = 200.0f;
+        constexpr uint32_t kProbeSunSamples = 8u;
 
         float toSun[3] = { -cfg.SunDirection[0], -cfg.SunDirection[1], -cfg.SunDirection[2] };
         NormalizeVec3(toSun);
+        float sunT[3], sunB[3];
+        BuildBasisProbe(toSun, sunT, sunB);
 
-        const size_t probesPerChunk = std::max<size_t>(16u, 65536u / spp);
+        const size_t probesPerChunk = std::max<size_t>(16u, 32768u / spp);
         Utility::ProgressReporter progress(
             "[bake-probes]",
             static_cast<double>(std::max<size_t>(1u, m_Probes.size())),
@@ -284,10 +408,10 @@ namespace Renderer
 
             m_RayTracer->DispatchRayBatch(ctx, rayBatch, hits);
 
-            // Trace sun visibility shadow rays for all valid primary hits so interior/alley probes match VLM occlusion.
-            std::vector<BakerRay> shadowRays;
+            // For every primary hit: trace (a) sun shadow ray AND (b) true secondary bounce sky-visibility ray.
+            std::vector<BakerRay> secondaryRays;
             std::vector<uint32_t> shadowMap(rayBatch.size(), UINT32_MAX);
-            shadowRays.reserve(rayBatch.size());
+            secondaryRays.reserve(rayBatch.size() * 2u);
             for (size_t i = 0u; i < rayBatch.size(); ++i)
             {
                 const BakerHit& hit = hits[i];
@@ -295,22 +419,63 @@ namespace Renderer
                     continue;
                 const Bvh4Triangle& tri = scene.Triangles[hit.TriangleIndex];
                 const BakerRay& ray = rayBatch[i];
+                const float hx = ray.Origin[0] + ray.Direction[0] * hit.T + tri.Normal[0] * 0.04f;
+                const float hy = ray.Origin[1] + ray.Direction[1] * hit.T + tri.Normal[1] * 0.04f;
+                const float hz = ray.Origin[2] + ray.Direction[2] * hit.T + tri.Normal[2] * 0.04f;
+
+                shadowMap[i] = static_cast<uint32_t>(secondaryRays.size());
+
                 BakerRay sr;
-                sr.Origin[0] = ray.Origin[0] + ray.Direction[0] * hit.T + tri.Normal[0] * 0.04f;
-                sr.Origin[1] = ray.Origin[1] + ray.Direction[1] * hit.T + tri.Normal[1] * 0.04f;
-                sr.Origin[2] = ray.Origin[2] + ray.Direction[2] * hit.T + tri.Normal[2] * 0.04f;
+                sr.Origin[0] = hx; sr.Origin[1] = hy; sr.Origin[2] = hz;
                 sr.TMin = 0.02f;
-                sr.Direction[0] = toSun[0];
-                sr.Direction[1] = toSun[1];
-                sr.Direction[2] = toSun[2];
+                sr.Direction[0] = toSun[0]; sr.Direction[1] = toSun[1]; sr.Direction[2] = toSun[2];
                 sr.TMax = maxRayLen;
-                shadowMap[i] = static_cast<uint32_t>(shadowRays.size());
-                shadowRays.push_back(sr);
+                secondaryRays.push_back(sr);
+
+                uint32_t rng = static_cast<uint32_t>(base + i) * 747796405u + 2891336453u;
+                BakerRay br;
+                br.Origin[0] = hx; br.Origin[1] = hy; br.Origin[2] = hz;
+                br.TMin = 0.02f;
+                SampleCosineHemisphereProbe(tri.Normal, Rand01Probe(rng), Rand01Probe(rng), br.Direction);
+                br.TMax = maxRayLen * 0.5f;
+                secondaryRays.push_back(br);
             }
 
-            std::vector<BakerHit> shadowHits;
-            if (!shadowRays.empty())
-                m_RayTracer->DispatchRayBatch(ctx, shadowRays, shadowHits);
+            std::vector<BakerHit> secondaryHits;
+            if (!secondaryRays.empty())
+                m_RayTracer->DispatchRayBatch(ctx, secondaryRays, secondaryHits);
+
+            // Trace 8 jittered sun-cone rays directly from each valid probe position for probe.SunVisibility.
+            std::vector<BakerRay> probeSunRays(chunkProbes * kProbeSunSamples);
+            for (size_t localIdx = 0; localIdx < chunkProbes; ++localIdx)
+            {
+                const Sh9ProbeRecord& probe = m_Probes[base + localIdx];
+                for (uint32_t k = 0; k < kProbeSunSamples; ++k)
+                {
+                    uint32_t rng = static_cast<uint32_t>(base + localIdx) * 1973u + k * 9277u + 31u;
+                    const float jx = (Rand01Probe(rng) - 0.5f) * 0.10f;
+                    const float jy = (Rand01Probe(rng) - 0.5f) * 0.10f;
+                    const float jz = (Rand01Probe(rng) - 0.5f) * 0.10f;
+                    const float cr = std::sqrt(Rand01Probe(rng)) * 0.01f;
+                    const float cphi = 2.0f * kPi * Rand01Probe(rng);
+                    float dir[3] = {
+                        toSun[0] + cr * (std::cos(cphi) * sunT[0] + std::sin(cphi) * sunB[0]),
+                        toSun[1] + cr * (std::cos(cphi) * sunT[1] + std::sin(cphi) * sunB[1]),
+                        toSun[2] + cr * (std::cos(cphi) * sunT[2] + std::sin(cphi) * sunB[2])
+                    };
+                    NormalizeVec3(dir);
+
+                    BakerRay& pr = probeSunRays[localIdx * kProbeSunSamples + k];
+                    pr.Origin[0] = probe.Position[0] + jx;
+                    pr.Origin[1] = probe.Position[1] + jy;
+                    pr.Origin[2] = probe.Position[2] + jz;
+                    pr.TMin = 0.02f;
+                    std::copy_n(dir, 3, pr.Direction);
+                    pr.TMax = maxRayLen;
+                }
+            }
+            std::vector<BakerHit> probeSunHits;
+            m_RayTracer->DispatchRayBatch(ctx, probeSunRays, probeSunHits);
 
             const float weight = (4.0f * kPi) / static_cast<float>(spp);
             for (size_t localIdx = 0; localIdx < chunkProbes; ++localIdx)
@@ -320,7 +485,18 @@ namespace Renderer
                 std::fill_n(probe.ShG, 9, 0.0f);
                 std::fill_n(probe.ShB, 9, 0.0f);
                 if (probe.Validity <= 0.01f)
+                {
+                    probe.SunVisibility = 0.0f;
                     continue;
+                }
+
+                uint32_t probeUnocc = 0u;
+                for (uint32_t k = 0; k < kProbeSunSamples; ++k)
+                {
+                    if (probeSunHits[localIdx * kProbeSunSamples + k].TriangleIndex == UINT32_MAX)
+                        ++probeUnocc;
+                }
+                probe.SunVisibility = static_cast<float>(probeUnocc) / static_cast<float>(kProbeSunSamples);
 
                 for (uint32_t s = 0; s < spp; ++s)
                 {
@@ -341,12 +517,33 @@ namespace Renderer
                         const float nDotL = std::max(0.0f,
                             tri.Normal[0] * toSun[0] + tri.Normal[1] * toSun[1] + tri.Normal[2] * toSun[2]);
                         const uint32_t sIdx = shadowMap[rayIdx];
-                        const float sunVis = (sIdx != UINT32_MAX && sIdx < shadowHits.size() &&
-                            shadowHits[sIdx].TriangleIndex == UINT32_MAX) ? 1.0f : 0.0f;
-                        const float skyFactor = (0.5f + 0.5f * tri.Normal[1]) * cfg.SkyIntensity * 0.25f;
-                        rad[0] = std::min(tri.Emissive[0], 4.0f) + tri.Albedo[0] * (cfg.SunColor[0] * cfg.SunIntensity * nDotL * sunVis * 0.20f + skyFactor);
-                        rad[1] = std::min(tri.Emissive[1], 4.0f) + tri.Albedo[1] * (cfg.SunColor[1] * cfg.SunIntensity * nDotL * sunVis * 0.20f + skyFactor);
-                        rad[2] = std::min(tri.Emissive[2], 4.0f) + tri.Albedo[2] * (cfg.SunColor[2] * cfg.SunIntensity * nDotL * sunVis * 0.20f + skyFactor);
+                        const bool hasPair = (sIdx != UINT32_MAX && sIdx + 1u < secondaryHits.size());
+                        const float sunVis = (hasPair && secondaryHits[sIdx].TriangleIndex == UINT32_MAX) ? 1.0f : 0.0f;
+
+                        float bounce[3] = {};
+                        if (hasPair)
+                        {
+                            const BakerHit& bh = secondaryHits[sIdx + 1u];
+                            if (bh.TriangleIndex == UINT32_MAX)
+                            {
+                                const float bDirY = secondaryRays[sIdx + 1u].Direction[1];
+                                const float sky = (0.4f + 0.6f * std::max(0.0f, bDirY)) * cfg.SkyIntensity;
+                                bounce[0] = 0.45f * sky * 0.55f;
+                                bounce[1] = 0.55f * sky * 0.55f;
+                                bounce[2] = 0.72f * sky * 0.55f;
+                            }
+                            else if (bh.TriangleIndex < scene.Triangles.size())
+                            {
+                                const Bvh4Triangle& hit2 = scene.Triangles[bh.TriangleIndex];
+                                bounce[0] = std::min(hit2.Emissive[0], 4.0f) + hit2.Albedo[0] * 0.05f;
+                                bounce[1] = std::min(hit2.Emissive[1], 4.0f) + hit2.Albedo[1] * 0.05f;
+                                bounce[2] = std::min(hit2.Emissive[2], 4.0f) + hit2.Albedo[2] * 0.05f;
+                            }
+                        }
+
+                        rad[0] = std::min(tri.Emissive[0], 6.0f) + tri.Albedo[0] * (cfg.SunColor[0] * cfg.SunIntensity * nDotL * sunVis * 0.28f + bounce[0]);
+                        rad[1] = std::min(tri.Emissive[1], 6.0f) + tri.Albedo[1] * (cfg.SunColor[1] * cfg.SunIntensity * nDotL * sunVis * 0.28f + bounce[1]);
+                        rad[2] = std::min(tri.Emissive[2], 6.0f) + tri.Albedo[2] * (cfg.SunColor[2] * cfg.SunIntensity * nDotL * sunVis * 0.28f + bounce[2]);
                     }
 
                     float basis[9];
@@ -364,18 +561,19 @@ namespace Renderer
             std::snprintf(
                 detail,
                 sizeof(detail),
-                "probes %zu/%zu (%u spp)",
+                "probes %zu/%zu (%u spp, %zu vols)",
                 base + chunkProbes,
                 m_Probes.size(),
-                spp);
+                spp,
+                m_Volumes.size());
             progress.Update(
                 static_cast<double>(base + chunkProbes),
                 detail,
                 base + chunkProbes >= m_Probes.size());
         }
 
-        char summary[96];
-        std::snprintf(summary, sizeof(summary), "%zu SH9 probes (%u spp)", m_Probes.size(), spp);
+        char summary[128];
+        std::snprintf(summary, sizeof(summary), "%zu SH9 probes across %zu volume(s) (%u spp)", m_Probes.size(), m_Volumes.size(), spp);
         progress.Finish(summary);
         return true;
     }
@@ -387,7 +585,7 @@ namespace Renderer
 
     bool PathTracedProbeBaker::ExportProbeArchive(const std::wstring& outPath, std::string* outError) const
     {
-        if (m_Probes.empty())
+        if (m_Probes.empty() || m_Volumes.empty())
         {
             if (outError != nullptr)
                 *outError = "No baked probes to export";
@@ -409,7 +607,10 @@ namespace Renderer
             return false;
         }
 
+        const uint32_t volCount = static_cast<uint32_t>(m_Volumes.size());
         ofs.write(reinterpret_cast<const char*>(&m_Header), sizeof(m_Header));
+        ofs.write(reinterpret_cast<const char*>(&volCount), sizeof(volCount));
+        ofs.write(reinterpret_cast<const char*>(m_Volumes.data()), m_Volumes.size() * sizeof(ProbeVolumeDesc));
         ofs.write(reinterpret_cast<const char*>(m_Probes.data()), m_Probes.size() * sizeof(Sh9ProbeRecord));
         return ofs.good();
     }

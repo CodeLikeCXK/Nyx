@@ -60,10 +60,13 @@ void ModelInstance::SetupInstanceData(InstanceConstants* instanceContants) const
         {
             InstanceConstants& data = instanceContants[localInstanceIdx++];
             data.MeshBufferIdx = meshPtr->matrixIdx + m_Alloc.meshConstantBase;
-			data.JointBufferIdx = 0XFFFFFFFF;
-			//std::memcpy(data.BoundingSphere, meshPtr->draw[i].boundingSphere, sizeof(float) * 4);
+			data.JointBufferIdx = 0xFFFFFFFFu;
             std::memcpy(data.BBoxMin, meshPtr->draw[i].boundingBoxMin, sizeof(float) * 3);
             std::memcpy(data.BBoxMax, meshPtr->draw[i].boundingBoxMax, sizeof(float) * 3);
+            data.MaxDrawDistance = 0.0f;
+            data.HlodClusterId = 0xFFFFFFFFu;
+            data.InstanceFlags = kInstanceFlagStatic;
+            data.StreamTier = 0u;
         }
     }
 }

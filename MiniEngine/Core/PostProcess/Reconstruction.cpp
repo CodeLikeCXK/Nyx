@@ -21,6 +21,8 @@ namespace Reconstruction
     using TemporalEffects::Mode;
 
     NumVar g_ToasterRenderScale("Graphics/Toaster Render Scale", 0.45f, 0.25f, 1.0f, 0.05f);
+    static const char* kToasterResPresetLabels[] = { "Scale", "540p", "600p", "720p", "Native" };
+    EnumVar g_ToasterResPreset("Graphics/Toaster Resolution Preset", 0, _countof(kToasterResPresetLabels), kToasterResPresetLabels);
     namespace
     {
         std::unique_ptr<DlssBackend::Context> s_Backend;
@@ -30,6 +32,10 @@ namespace Reconstruction
         PixelSize s_Output = {}, s_Render = {};
         std::array<PixelSize, 7> s_SupportedSizes = {};
         float s_LastToasterScale = -1.0f;
+        int32_t s_LastToasterResPreset = -1;
+        uint32_t s_ExplicitRenderWidth = 0u;
+        uint32_t s_ExplicitRenderHeight = 0u;
+        uint32_t s_TargetRenderHeight = 0u;
         bool s_Dirty = true;
         bool s_Failed = false;
         RootSignature s_DiagnosticsRoot;
@@ -75,9 +81,32 @@ namespace Reconstruction
         s_Status = {};
         s_Dirty = true;
         s_LastToasterScale = -1.0f;
+        s_LastToasterResPreset = -1;
+        s_ExplicitRenderWidth = 0u;
+        s_ExplicitRenderHeight = 0u;
+        s_TargetRenderHeight = 0u;
         float cliScale = 0.0f;
         if (CommandLineArgs::GetFloat(L"renderScale", cliScale) && cliScale > 0.0f)
+        {
             g_ToasterRenderScale = std::clamp(cliScale, 0.25f, 1.0f);
+            g_ToasterResPreset = 0;
+        }
+        uint32_t cliTargetHeight = 0u;
+        if (CommandLineArgs::GetInteger(L"targetHeight", cliTargetHeight) && cliTargetHeight >= 180u)
+        {
+            SetTargetRenderHeight(cliTargetHeight);
+        }
+        std::wstring cliRenderRes;
+        if (CommandLineArgs::GetString(L"renderRes", cliRenderRes) && !cliRenderRes.empty())
+        {
+            uint32_t rw = 0u, rh = 0u;
+            if (swscanf_s(cliRenderRes.c_str(), L"%ux%u", &rw, &rh) == 2 ||
+                swscanf_s(cliRenderRes.c_str(), L"%uX%u", &rw, &rh) == 2)
+            {
+                if (rw >= 320u && rh >= 180u)
+                    SetTargetRenderResolution(rw, rh);
+            }
+        }
         s_Failed = false;
         s_Output = s_Render = {};
         s_SupportedSizes = {};
@@ -103,6 +132,52 @@ namespace Reconstruction
         s_DiagnosticsBuffer.Destroy();
         s_DiagnosticsFrame = UINT64_MAX;
         s_DiagnosticsPresentedFrame = UINT64_MAX;
+    }
+
+    void SetTargetRenderResolution(uint32_t width, uint32_t height)
+    {
+        s_ExplicitRenderWidth = std::max(320u, width) & ~1u;
+        s_ExplicitRenderHeight = std::max(180u, height) & ~1u;
+        s_TargetRenderHeight = 0u;
+        g_ToasterResPreset = 0;
+        s_Dirty = true;
+        TemporalEffects::InvalidateHistory(TemporalEffects::ResetReason::RenderInterrupted);
+    }
+
+    void SetTargetRenderHeight(uint32_t height)
+    {
+        s_ExplicitRenderWidth = 0u;
+        s_ExplicitRenderHeight = 0u;
+        s_TargetRenderHeight = std::max(180u, height) & ~1u;
+        if (s_TargetRenderHeight == 540u)
+            g_ToasterResPreset = 1;
+        else if (s_TargetRenderHeight == 600u)
+            g_ToasterResPreset = 2;
+        else if (s_TargetRenderHeight == 720u)
+            g_ToasterResPreset = 3;
+        else
+            g_ToasterResPreset = 0;
+        s_Dirty = true;
+        TemporalEffects::InvalidateHistory(TemporalEffects::ResetReason::RenderInterrupted);
+    }
+
+    void CycleToasterResolutionPreset()
+    {
+        s_ExplicitRenderWidth = 0u;
+        s_ExplicitRenderHeight = 0u;
+        s_TargetRenderHeight = 0u;
+        const int32_t cur = static_cast<int32_t>(g_ToasterResPreset);
+        // Cycle 540p (1) -> 600p (2) -> 720p (3) -> Native (4) -> 540p (1)
+        const int32_t next = (cur < 1 || cur >= 4) ? 1 : (cur + 1);
+        g_ToasterResPreset = next;
+        s_Dirty = true;
+        TemporalEffects::InvalidateHistory(TemporalEffects::ResetReason::RenderInterrupted);
+    }
+
+    const char* GetToasterResolutionPresetLabel()
+    {
+        const int32_t cur = std::clamp(static_cast<int32_t>(g_ToasterResPreset), 0, static_cast<int32_t>(_countof(kToasterResPresetLabels)) - 1);
+        return kToasterResPresetLabels[cur];
     }
 
     void SetSettings(const ReconstructionSettings& settings)
@@ -145,9 +220,11 @@ namespace Reconstruction
         if (SelectUpscalerByCaps(caps) == UpscalerBackendKind::Spatial)
         {
             const float reqScale = std::clamp(static_cast<float>(g_ToasterRenderScale), 0.25f, 1.0f);
-            if (reqScale != s_LastToasterScale)
+            const int32_t reqPreset = static_cast<int32_t>(g_ToasterResPreset);
+            if (reqScale != s_LastToasterScale || reqPreset != s_LastToasterResPreset)
             {
                 s_LastToasterScale = reqScale;
+                s_LastToasterResPreset = reqPreset;
                 s_Dirty = true;
             }
 
@@ -158,19 +235,78 @@ namespace Reconstruction
             TemporalEffects::EnableTAA = false;
             s_Backend->ReleaseFeature();
 
-            if (!nativeDebugView && reqScale < 0.99f && output.IsValid())
+            if (!nativeDebugView && output.IsValid())
             {
-                uint32_t rw = std::max(320u, static_cast<uint32_t>(std::round(output.width * reqScale)) & ~1u);
-                uint32_t rh = std::max(180u, static_cast<uint32_t>(std::round(output.height * reqScale)) & ~1u);
-                if (reqScale <= 0.50f && rh > 720u)
+                // Priority 1: explicit -renderRes WxH when preset == Scale (0)
+                if (reqPreset == 0 && s_ExplicitRenderWidth > 0u && s_ExplicitRenderHeight > 0u)
                 {
-                    rh = 720u;
-                    rw = std::max(320u, static_cast<uint32_t>(std::round(static_cast<double>(output.width) * 720.0 / output.height)) & ~1u);
+                    const uint32_t rw = std::clamp(s_ExplicitRenderWidth, 320u, output.width) & ~1u;
+                    const uint32_t rh = std::clamp(s_ExplicitRenderHeight, 180u, output.height) & ~1u;
+                    if (rw < output.width || rh < output.height)
+                    {
+                        s_Render = { rw, rh };
+                        s_Status.spatialFallback = true;
+                        s_Dirty = false;
+                        return s_Render;
+                    }
+                    s_Render = {};
+                    s_Status.spatialFallback = false;
+                    s_Dirty = false;
+                    return {};
                 }
-                s_Render = { rw, rh };
-                s_Status.spatialFallback = true;
-                s_Dirty = false;
-                return s_Render;
+
+                // Priority 2: preset (540p / 600p / 720p / Native) or explicit -targetHeight
+                uint32_t targetH = 0u;
+                if (reqPreset == 1) targetH = 540u;
+                else if (reqPreset == 2) targetH = 600u;
+                else if (reqPreset == 3) targetH = 720u;
+                else if (reqPreset == 4)
+                {
+                    s_Render = {};
+                    s_Status.spatialFallback = false;
+                    s_Dirty = false;
+                    return {};
+                }
+                else if (s_TargetRenderHeight > 0u)
+                {
+                    targetH = s_TargetRenderHeight;
+                }
+
+                if (targetH > 0u)
+                {
+                    if (targetH >= output.height)
+                    {
+                        s_Render = {};
+                        s_Status.spatialFallback = false;
+                        s_Dirty = false;
+                        return {};
+                    }
+                    const uint32_t rh = std::max(180u, targetH) & ~1u;
+                    const uint32_t rw = std::clamp(
+                        static_cast<uint32_t>(std::round(static_cast<double>(output.width) * static_cast<double>(rh) / static_cast<double>(output.height))),
+                        320u,
+                        output.width) & ~1u;
+                    s_Render = { rw, rh };
+                    s_Status.spatialFallback = true;
+                    s_Dirty = false;
+                    return s_Render;
+                }
+
+                // Priority 3: legacy g_ToasterRenderScale ratio
+                if (reqScale < 0.99f)
+                {
+                    uint32_t rw = std::max(320u, static_cast<uint32_t>(std::round(output.width * reqScale)) & ~1u);
+                    uint32_t rh = std::max(180u, static_cast<uint32_t>(std::round(output.height * reqScale)) & ~1u);
+                    if (reqScale <= 0.50f && rh > 720u)
+                    {
+                        rh = 720u;
+                        rw = std::max(320u, static_cast<uint32_t>(std::round(static_cast<double>(output.width) * 720.0 / output.height)) & ~1u);
+                    }
+                    s_Render = { rw, rh };
+                    s_Status.spatialFallback = true;
+                    s_Dirty = false;
+                    return s_Render;
+                }
             }
 
             s_Render = {};

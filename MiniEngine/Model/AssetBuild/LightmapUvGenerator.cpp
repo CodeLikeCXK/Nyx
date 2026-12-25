@@ -683,14 +683,17 @@ bool LightmapUvGenerator::PackInstanceRectsToAtlas(
     const std::vector<float>& nodeWorldAreas,
     uint32_t atlasRes,
     uint32_t gutterPx,
-    std::vector<VlmInstanceTransform>& outTransforms)
+    std::vector<VlmInstanceTransform>& outTransforms,
+    float minAreaSqMeters)
 {
     outTransforms.assign(nodeWorldAreas.size(), {});
     if (nodeWorldAreas.empty() || atlasRes < 64u)
         return false;
 
     std::vector<uint32_t> activeNodes;
+    std::vector<uint32_t> filteredNodes;
     activeNodes.reserve(nodeWorldAreas.size());
+    filteredNodes.reserve(nodeWorldAreas.size());
     double sumSqrtArea = 0.0;
     double sumArea = 0.0;
     for (uint32_t i = 0u; i < static_cast<uint32_t>(nodeWorldAreas.size()); ++i)
@@ -698,12 +701,32 @@ bool LightmapUvGenerator::PackInstanceRectsToAtlas(
         if (nodeWorldAreas[i] > 1e-6f)
         {
             activeNodes.push_back(i);
-            sumSqrtArea += std::sqrt(static_cast<double>(nodeWorldAreas[i]));
-            sumArea += static_cast<double>(nodeWorldAreas[i]);
+            if (minAreaSqMeters <= 0.0f || nodeWorldAreas[i] >= minAreaSqMeters)
+                filteredNodes.push_back(i);
         }
     }
     if (activeNodes.empty())
         return false;
+
+    const bool appliedStrip = (minAreaSqMeters > 0.0f && filteredNodes.size() >= 16u);
+    const size_t totalActiveCount = activeNodes.size();
+    if (appliedStrip)
+        activeNodes.swap(filteredNodes);
+
+    for (uint32_t i : activeNodes)
+    {
+        sumSqrtArea += std::sqrt(static_cast<double>(nodeWorldAreas[i]));
+        sumArea += static_cast<double>(nodeWorldAreas[i]);
+    }
+    if (minAreaSqMeters > 0.0f)
+    {
+        std::printf(
+            "[LightmapUvGenerator] VLM area strip (minArea=%.3f m^2): packed=%zu / %zu active nodes (stripped=%zu -> SH9 probe fallback)\n",
+            minAreaSqMeters,
+            activeNodes.size(),
+            totalActiveCount,
+            totalActiveCount - activeNodes.size());
+    }
 
     std::stable_sort(activeNodes.begin(), activeNodes.end(), [&](uint32_t a, uint32_t b)
     {

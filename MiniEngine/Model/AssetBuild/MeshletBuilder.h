@@ -17,6 +17,7 @@ struct MeshletBuildSettings
 	uint32_t MinMeshletTriangles = 32;
 	uint32_t TargetMeshletsPerGroup = 32;
 	uint32_t MaxBVHNodeChildren = 8;
+	uint32_t MaxLodLevels = 0u; // 0 = unlimited DAG; 1 = flat single-level root-pinned meshlets (for HLOD proxies)
 
 	float ClusterSplitFactor = 2.0f;
 

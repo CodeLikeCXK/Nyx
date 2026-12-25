@@ -72,51 +72,35 @@ bool ShouldDiscardPixel(float2 uv0, uint packedMaterialInfo, bool isFrontFace)
 [shader("vertex")]
 VBufferVsOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 {
-    const uint halfCap = g_VBufferVS.MaxVisibleMeshlets >> 1u;
-    uint passBaseOffset = 0u;
-    uint upperBound = halfCap;
-    if (g_VBufferVS.CommandStartOffset == 1u)
-    {
-        passBaseOffset = GetTaskQueueStateBufferSRV()[0].PassState[0].VisibleMeshletCount;
-        upperBound = halfCap;
-    }
-    else if (g_VBufferVS.CommandStartOffset == 2u)
-    {
-        passBaseOffset = halfCap;
-        upperBound = g_VBufferVS.MaxVisibleMeshlets;
-    }
-    else if (g_VBufferVS.CommandStartOffset == 3u)
-    {
-        passBaseOffset = halfCap + GetTaskQueueStateBufferSRV()[0].PassState[0].NodeCount;
-        upperBound = g_VBufferVS.MaxVisibleMeshlets;
-    }
-    const uint commandIndex = passBaseOffset + instanceId;
+    const uint passIdx = g_VBufferVS.CommandStartOffset / VIS_TOTAL_BUCKETS;
+    const uint bucket = g_VBufferVS.CommandStartOffset % VIS_TOTAL_BUCKETS;
+    const uint bStart = GetVisBucketOffset(bucket, g_VBufferVS.MaxVisibleMeshlets);
+    const uint bCap = GetVisBucketCap(bucket, g_VBufferVS.MaxVisibleMeshlets);
+    const uint bPassBase = (passIdx == 1u)
+        ? min(GetTaskQueueStateBufferSRV()[0].BucketCounts[bucket], bCap)
+        : 0u;
+    const uint commandIndex = bStart + bPassBase + instanceId;
     const uint triIndex = vertexId / 3u;
     const uint cornerIndex = vertexId % 3u;
 
-    if (commandIndex >= upperBound)
+    if (commandIndex >= bStart + bCap)
         return MakeInvalidVsOutput();
 
-    const VisibleMeshletPayload payload = GetVisibleMeshletPayload(commandIndex);
-    const InstanceConstant inst = LoadInstanceConstant(payload.InstanceIndex);
-    const MeshConstant meshInstance = LoadMeshConstant(inst.MeshBufferIdx);
-
-    StructuredBuffer<GroupDataLocation> groupDataLocationSRV = GetGroupDataLocationBufferSRV();
-    const GroupDataLocation groupDataLocation = groupDataLocationSRV[payload.GetGroupIndex()];
-    if (groupDataLocation.ChunkIndex == INVALID_CHUNK_INDEX)
+    ByteAddressBuffer metaBuf = GetVisibleMeshletRasterMetaBufferSRV();
+    const uint4 meta0 = metaBuf.Load4(commandIndex * 32u);
+    const uint triCount = meta0.x >> 24u;
+    if (triIndex >= triCount)
         return MakeInvalidVsOutput();
 
-    const uint groupByteOffset = groupDataLocation.ByteOffset;
-    ByteAddressBuffer geometryChunksBuffer = GetGeometryChunksBufferSRV(groupDataLocation.ChunkIndex);
-    MeshletHeader meshletHeader = geometryChunksBuffer.Load<MeshletHeader>(
-        groupByteOffset + sizeof(GroupHeader) + payload.GetMeshletIndex() * sizeof(MeshletHeader));
+    const uint4 meta1 = metaBuf.Load4(commandIndex * 32u + 16u);
+    const uint meshBufferIdx = meta0.x & 0x00FFFFFFu;
+    const uint chunkIndex = meta0.y & 0xFFFFu;
+    const uint positionByteOffset = meta0.z;
+    const uint indexByteOffset = meta0.w;
 
-    if (triIndex >= meshletHeader.GetTriangleCount())
-        return MakeInvalidVsOutput();
-
-    const uint positionByteOffset = groupByteOffset + meshletHeader.PositionOffset;
-    const uint indexByteOffset = groupByteOffset + meshletHeader.TriangleOffset;
-    const Compressed1Header positionHeader = LoadCompressed1Header(geometryChunksBuffer, positionByteOffset);
+    const MeshConstant meshInstance = LoadMeshConstant(meshBufferIdx);
+    ByteAddressBuffer geometryChunksBuffer = GetGeometryChunksBufferSRV(chunkIndex);
+    const Compressed1Header positionHeader = UnpackCompressed1Header(meta1.xyz);
     const uint3 triIndices = LoadAndUnpackTriangle(geometryChunksBuffer, indexByteOffset, triIndex);
     const uint localVertexId = (cornerIndex == 0u) ? triIndices.x : ((cornerIndex == 1u) ? triIndices.y : triIndices.z);
 
@@ -134,11 +118,12 @@ VBufferVsOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Ins
 #endif
 
 #if defined(ALPHA_TEST) || defined(DEPTH_ONLY)
-    const uint psoFlags = meshletHeader.GetPSOFlags();
-    const uint materialIndex = meshletHeader.GetMaterialBufferIndex();
+    const uint psoFlags = meta0.y >> 16u;
+    const uint materialIndex = meta1.w & 0xFFFFu;
+    const uint vertexCount = (meta1.w >> 16u) & 0xFFu;
     const bool isAlphaTest = (psoFlags & PSO_ALPHA_TEST) != 0u;
     const bool isTwoSided = (psoFlags & PSO_TWO_SIDED) != 0u;
-    const bool isWorldFlipped = determinant((float3x3)meshInstance.WorldMatrix) < 0.0f;
+    const bool isWorldFlipped = (meta1.w & (1u << 24u)) != 0u;
 
     output.PackedMaterialInfo =
         (materialIndex & 0xFFFFu) |
@@ -148,17 +133,23 @@ VBufferVsOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Ins
 
     if (isAlphaTest)
     {
+        const VisibleMeshletPayload payload = GetVisibleMeshletPayload(commandIndex);
+        const GroupDataLocation groupDataLocation = GetGroupDataLocationBufferSRV()[payload.GetGroupIndex()];
+        const uint meshletHdrOffset =
+            groupDataLocation.ByteOffset + sizeof(GroupHeader) + payload.GetMeshletIndex() * sizeof(MeshletHeader);
+        const uint attributeByteOffset =
+            groupDataLocation.ByteOffset + geometryChunksBuffer.Load(meshletHdrOffset + 44u);
+
         const MaterialConstant mat = LoadMaterialConstant(materialIndex);
         uint baseColorUvSet = 0u;
         MaterialTextureBinding baseColorBinding;
         if (TryFindMaterialTextureBinding(mat, MATERIAL_TEXTURE_USAGE_BASE_COLOR, baseColorBinding))
             baseColorUvSet = baseColorBinding.UvSet;
 
-        const uint attributeByteOffset = groupByteOffset + meshletHeader.AttributeOffset;
         const BaseColorUvBlock uvBlock = LoadBaseColorUvBlock(
             geometryChunksBuffer,
             attributeByteOffset,
-            meshletHeader.GetVertexCount(),
+            vertexCount,
             psoFlags,
             baseColorUvSet);
         output.UV0 = DecodeBaseColorUv(geometryChunksBuffer, uvBlock, localVertexId);

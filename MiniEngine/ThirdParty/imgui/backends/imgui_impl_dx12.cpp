@@ -220,6 +220,17 @@ static inline void SafeRelease(T*& res)
     res = nullptr;
 }
 
+static inline void ReleaseResourceDeferredOrImmediate(ImGui_ImplDX12_Data* bd, ID3D12Resource*& res)
+{
+    if (res == nullptr)
+        return;
+    if (bd != nullptr && bd->InitInfo.DeferredReleaseFn != nullptr)
+        bd->InitInfo.DeferredReleaseFn(res, bd->InitInfo.DeferredReleaseUserData);
+    else
+        res->Release();
+    res = nullptr;
+}
+
 // Render function
 void ImGui_ImplDX12_RenderDrawData(ImDrawData* draw_data, ID3D12GraphicsCommandList* command_list)
 {
@@ -242,7 +253,7 @@ void ImGui_ImplDX12_RenderDrawData(ImDrawData* draw_data, ID3D12GraphicsCommandL
     // Create and grow vertex/index buffers if needed
     if (fr->VertexBuffer == nullptr || fr->VertexBufferSize < draw_data->TotalVtxCount)
     {
-        SafeRelease(fr->VertexBuffer);
+        ReleaseResourceDeferredOrImmediate(bd, fr->VertexBuffer);
         fr->VertexBufferSize = draw_data->TotalVtxCount + 5000;
         D3D12_HEAP_PROPERTIES props = {};
         props.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -263,7 +274,7 @@ void ImGui_ImplDX12_RenderDrawData(ImDrawData* draw_data, ID3D12GraphicsCommandL
     }
     if (fr->IndexBuffer == nullptr || fr->IndexBufferSize < draw_data->TotalIdxCount)
     {
-        SafeRelease(fr->IndexBuffer);
+        ReleaseResourceDeferredOrImmediate(bd, fr->IndexBuffer);
         fr->IndexBufferSize = draw_data->TotalIdxCount + 10000;
         D3D12_HEAP_PROPERTIES props = {};
         props.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -371,7 +382,7 @@ static void ImGui_ImplDX12_DestroyTexture(ImTextureData* tex)
         IM_ASSERT(backend_tex->hFontSrvGpuDescHandle.ptr == (UINT64)tex->TexID);
         ImGui_ImplDX12_Data* bd = ImGui_ImplDX12_GetBackendData();
         bd->InitInfo.SrvDescriptorFreeFn(&bd->InitInfo, backend_tex->hFontSrvCpuDescHandle, backend_tex->hFontSrvGpuDescHandle);
-        SafeRelease(backend_tex->pTextureResource);
+        ReleaseResourceDeferredOrImmediate(bd, backend_tex->pTextureResource);
         backend_tex->hFontSrvCpuDescHandle.ptr = 0;
         backend_tex->hFontSrvGpuDescHandle.ptr = 0;
         IM_DELETE(backend_tex);
@@ -417,8 +428,15 @@ void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
         desc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
         ID3D12Resource* pTexture = nullptr;
-        bd->pd3dDevice->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+        HRESULT hr = bd->pd3dDevice->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&pTexture));
+        IM_ASSERT(SUCCEEDED(hr));
+        if (FAILED(hr) || pTexture == nullptr)
+        {
+            bd->InitInfo.SrvDescriptorFreeFn(&bd->InitInfo, backend_tex->hFontSrvCpuDescHandle, backend_tex->hFontSrvGpuDescHandle);
+            IM_DELETE(backend_tex);
+            return;
+        }
 
         // Create SRV
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc;
@@ -467,7 +485,7 @@ void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
                 bd->pTexUploadBuffer->Unmap(0, &range);
                 bd->pTexUploadBufferMapped = nullptr;
             }
-            SafeRelease(bd->pTexUploadBuffer);
+            ReleaseResourceDeferredOrImmediate(bd, bd->pTexUploadBuffer);
 
             D3D12_RESOURCE_DESC desc;
             ZeroMemory(&desc, sizeof(desc));
@@ -492,10 +510,21 @@ void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
             HRESULT hr = bd->pd3dDevice->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&bd->pTexUploadBuffer));
             IM_ASSERT(SUCCEEDED(hr));
+            if (FAILED(hr) || bd->pTexUploadBuffer == nullptr)
+            {
+                bd->pTexUploadBufferSize = 0;
+                return;
+            }
 
             D3D12_RANGE range = {0, upload_size};
             hr = bd->pTexUploadBuffer->Map(0, &range, &bd->pTexUploadBufferMapped);
             IM_ASSERT(SUCCEEDED(hr));
+            if (FAILED(hr) || bd->pTexUploadBufferMapped == nullptr)
+            {
+                ReleaseResourceDeferredOrImmediate(bd, bd->pTexUploadBuffer);
+                bd->pTexUploadBufferSize = 0;
+                return;
+            }
             bd->pTexUploadBufferSize = upload_size;
         }
 

@@ -125,13 +125,23 @@ SamplerState GetNonUniformSamplerDescriptor(uint descriptorIndex)
 }
 #endif
 
-// Mirrors C++ InstanceConstants in ConstantBuffers.h.
+#define INSTANCE_FLAG_NONE               0u
+#define INSTANCE_FLAG_HLOD_PROXY         (1u << 0u)
+#define INSTANCE_FLAG_STATIC             (1u << 1u)
+#define INSTANCE_FLAG_DYNAMIC_ACTOR      (1u << 2u)
+#define INSTANCE_FLAG_CAST_DYNAMIC_SHADOW (1u << 3u)
+
+// Mirrors C++ InstanceConstants in ConstantBuffers.h (48 bytes).
 struct InstanceConstant
 {
     float3 BBoxMin;
     float3 BBoxMax;
     uint MeshBufferIdx;
     uint JointBufferIdx;
+    float MaxDrawDistance;
+    uint HlodClusterId;
+    uint InstanceFlags;
+    uint StreamTier;
 };
 
 // Mirrors C++ MeshConstants in ConstantBuffers.h.
@@ -218,15 +228,18 @@ StructuredBuffer<GroupDataLocation> GetGroupDataLocationBufferSRV() { return g_S
 StructuredBuffer<uint> GetGroupNodeIndicesBufferSRV() { return g_Sm62UintSRV[GetBindlessResourceIndex(SRV_GROUP_NODE_INDICES_BUFFER)]; }
 StructuredBuffer<VisibleMeshletPayload> GetVisibleMeshletBufferSRV() { return g_Sm62VisibleMeshletSRV[GetBindlessResourceIndex(SRV_VISIBLE_MESHLET_BUFFER)]; }
 VisibleMeshletPayload GetVisibleMeshletPayload(uint index) { return GetVisibleMeshletBufferSRV()[index]; }
+ByteAddressBuffer GetVisibleMeshletRasterMetaBufferSRV() { return g_Sm62ByteAddressSRV[GetBindlessResourceIndex(SRV_VISIBLE_MESHLET_RASTER_META_BUFFER)]; }
 StructuredBuffer<QueueState> GetTaskQueueStateBufferSRV() { return g_Sm62QueueStateSRV[GetBindlessResourceIndex(SRV_TASK_QUEUE_STATE_BUFFER)]; }
 ByteAddressBuffer GetInstanceConstantBufferSRV() { return g_Sm62ByteAddressSRV[GetBindlessResourceIndex(SRV_INSTANCE_CONSTANTS_BUFFER)]; }
 ByteAddressBuffer GetMeshConstantBufferSRV() { return g_Sm62ByteAddressSRV[GetBindlessResourceIndex(SRV_MESH_CONSTANTS_BUFFER)]; }
 ByteAddressBuffer GetMaterialConstantBufferSRV() { return g_Sm62ByteAddressSRV[GetBindlessResourceIndex(SRV_MATERIAL_CONSTANTS_BUFFER)]; }
 StructuredBuffer<MaterialTextureBinding> GetMaterialTextureBindingBufferSRV() { return g_Sm62MatTexBindingSRV[GetBindlessResourceIndex(SRV_MATERIAL_TEXTURE_BINDINGS_BUFFER)]; }
+StructuredBuffer<uint> GetHlodClusterStateBufferSRV() { return g_Sm62UintSRV[GetBindlessResourceIndex(SRV_HLOD_CLUSTER_STATE_BUFFER)]; }
 ByteAddressBuffer GetJointBufferSRV() { return g_Sm62ByteAddressSRV[GetBindlessResourceIndex(SRV_JOINTS_BUFFER)]; }
 RWStructuredBuffer<QueueState> GetTaskQueueStateBufferUAV() { return g_Sm62RWQueueState[GetBindlessResourceIndex(UAV_TASK_QUEUE_STATE_BUFFER)]; }
 RWByteAddressBuffer GetTaskQueueBufferUAV() { return g_Sm62RWByteAddress[GetBindlessResourceIndex(UAV_TASK_QUEUE_BUFFER)]; }
 RWStructuredBuffer<VisibleMeshletPayload> GetVisibleMeshletBufferUAV() { return g_Sm62RWVisibleMeshlet[GetBindlessResourceIndex(UAV_VISIBLE_MESHLET_BUFFER)]; }
+RWByteAddressBuffer GetVisibleMeshletRasterMetaBufferUAV() { return g_Sm62RWByteAddress[GetBindlessResourceIndex(UAV_VISIBLE_MESHLET_RASTER_META_BUFFER)]; }
 RWStructuredBuffer<DispatchMeshCommand> GetDispatchMeshBufferUAV() { return g_Sm62RWDispatchMesh[GetBindlessResourceIndex(UAV_INDIRECT_DISPATCH_MESHES_BASE)]; }
 RWByteAddressBuffer GetLightGridUAV() { return g_Sm62RWByteAddress[GetBindlessResourceIndex(UAV_LIGHT_GRID)]; }
 RWByteAddressBuffer GetLightGridBitMaskUAV() { return g_Sm62RWByteAddress[GetBindlessResourceIndex(UAV_LIGHT_GRID_MASK)]; }
@@ -425,6 +438,11 @@ ByteAddressBuffer GetJointBufferSRV()
     return GetBindlessResourceHandle<ByteAddressBuffer>(SRV_JOINTS_BUFFER);
 }
 
+StructuredBuffer<uint> GetHlodClusterStateBufferSRV()
+{
+    return GetBindlessResourceHandle<StructuredBuffer<uint>>(SRV_HLOD_CLUSTER_STATE_BUFFER);
+}
+
 RWStructuredBuffer<QueueState> GetTaskQueueStateBufferUAV()
 {
     return GetBindlessResourceHandle<RWStructuredBuffer<QueueState>>(UAV_TASK_QUEUE_STATE_BUFFER);
@@ -493,6 +511,16 @@ RWTexture2D<uint64_t> GetVBufferUAV()
 RWByteAddressBuffer GetGeometryStreamingRequestMaskBufferUAV()
 {
     return GetBindlessResourceHandle<RWByteAddressBuffer>(UAV_GEOMETRY_STREAMING_REQUEST_MASK_BUFFER);
+}
+
+ByteAddressBuffer GetVisibleMeshletRasterMetaBufferSRV()
+{
+    return GetBindlessResourceHandle<ByteAddressBuffer>(SRV_VISIBLE_MESHLET_RASTER_META_BUFFER);
+}
+
+RWByteAddressBuffer GetVisibleMeshletRasterMetaBufferUAV()
+{
+    return GetBindlessResourceHandle<RWByteAddressBuffer>(UAV_VISIBLE_MESHLET_RASTER_META_BUFFER);
 }
 #endif
 

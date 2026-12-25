@@ -28,6 +28,8 @@ namespace EngineProfiling
     bool IsPaused();
     void ToggleProfiler();
     float GetTotalGpuTimeMs();
+    float GetLastTotalGpuTimeMs();
+    float GetBlockGpuTimeMs(const std::wstring& name);
     void DumpStatsToStdout();
 }
 

@@ -276,6 +276,14 @@ classDiagram
             +Initialize()
             +UpscaleAndSharpen(ctx, srcColor, dstColor)
         }
+        class DualCurveLodConfig {
+            <<NEW - P2>>
+            +float LodErrorNear
+            +float LodErrorFar
+            +float LodDistNear
+            +float LodDistFar
+            +float NearAdaptiveWeight
+        }
     }
 
     namespace Model_Streaming_VT {
@@ -320,6 +328,13 @@ classDiagram
             +ResolveFeedbackAndStream(ctx) override
             +AttachVlmContainer(container) bool
             +MapLockstepTilePair(pairId, mip, tileIdx) override
+        }
+        class HlodRuntimeManager {
+            <<NEW - P2>>
+            +LoadForModel(model) bool
+            +Update(ctx, cameraPos)
+            +LookupDrawMeta(flatDrawIdx, clusterId, isProxy) bool
+            +Shutdown()
         }
     }
 
@@ -441,6 +456,16 @@ classDiagram
             <<KEEP>>
             +compare_images(image_a_path, image_b_path, mode)
         }
+        class StaticMeshBatcher {
+            <<NEW - P2>>
+            +RunStaticSpatialBatching(modelData, asset, requests, ...)
+            +PreSimplifyPrimitive(vb, ib, ...)
+            +AppendRootLeafGraphNode(graph, translation)
+        }
+        class HlodBuilder {
+            <<NEW - P2>>
+            +BuildAndAppendSpatialHlod(modelData, dynamicNodes, streamCtx, cookOpts, outStats)
+        }
     }
 
     %% Inheritance / Interface Realizations
@@ -506,6 +531,11 @@ classDiagram
     VirtualLightmapBaker --> ProgressReporter : Stage 2/3 progress
     PathTracedProbeBaker --> ProgressReporter : probe bake progress
     NyxBakerCLI --> ProgressReporter : CLI progress
+    BfsIndirectDagCuller --> DualCurveLodConfig : dual LOD curve
+    SceneViewer --> HlodRuntimeManager : Update(cameraPos)
+    HlodRuntimeManager --> Renderer : SRV_HLOD_CLUSTER_STATE_BUFFER
+    NyxBakerCLI --> StaticMeshBatcher : cook-mesh --batch-cell
+    NyxBakerCLI --> HlodBuilder : cook-mesh --build-hlod
 
     %% Color Classes
     classDef newClass fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px,color:#1b5e20
@@ -563,6 +593,10 @@ classDiagram
     class VirtualLightmapBaker newClass
     class PathTracedProbeBaker newClass
     class MitsubaValidator retClass
+    class DualCurveLodConfig newClass
+    class StaticMeshBatcher newClass
+    class HlodBuilder newClass
+    class HlodRuntimeManager newClass
 ```
 
 ## 3. Forbidden Architectural Boundaries (Enforced by `verify`)
@@ -636,6 +670,10 @@ classDiagram
 | `ComputeBvhRayTracer` | `new` | `MiniEngine/Model/Baker/ComputeBvhRayTracer.h`, `MiniEngine/Model/Baker/ComputeBvhRayTracer.cpp` | SM 6.2 Compute 4-wide BVH ray tracer with fixed <=64K ray GPU window, per-chunk Flush(true), dynamic m_MaxMicroBatchMs throttling, and OpenMP CPU fallback. |
 | `VirtualLightmapBaker` | `new` | `MiniEngine/Model/Baker/VirtualLightmapBaker.h`, `MiniEngine/Model/Baker/VirtualLightmapBaker.cpp` | Offline FP32 accumulation + Feed Cache multi-bounce + variance convergence + bilateral/seam denoise + 4px gutter dilation + DirectXTex BC6H/BC7 export. |
 | `PathTracedProbeBaker` | `new` | `MiniEngine/Model/Baker/PathTracedProbeBaker.h`, `MiniEngine/Model/Baker/PathTracedProbeBaker.cpp` | Shares BVH & Feed Cache with VLM baker; outputs SH9 grid in P2 and Chebyshev + LocalReflectionProbes in P3. |
+| `DualCurveLodConfig` | `new` | `MiniEngine/Model/VirtualGeometry/BfsIndirectDagCuller.h` | P2.5 near/far dual-curve LOD error profile keeping near combat zone sharp under VG pressure. |
+| `StaticMeshBatcher` | `new` | `MiniEngine/Model/AssetBuild/StaticMeshBatcher.h`, `MiniEngine/Model/AssetBuild/StaticMeshBatcher.cpp` | P2.5 streaming 16m XZ spatial-cell static mesh batcher with optional meshopt pre-simplification. |
+| `HlodBuilder` | `new` | `MiniEngine/Model/AssetBuild/HlodBuilder.h`, `MiniEngine/Model/AssetBuild/HlodBuilder.cpp` | P2.5 lightweight spatial HLOD builder simplifying coarse leaf groups into root-pinned proxy meshlets + .nyxhlod sidecar. |
+| `HlodRuntimeManager` | `new` | `MiniEngine/Model/Scene/HlodRuntimeManager.h`, `MiniEngine/Model/Scene/HlodRuntimeManager.cpp` | P2.5 hysteresis-driven HLOD state manager updating SRV_HLOD_CLUSTER_STATE_BUFFER for wave-uniform InstanceCull gating. |
 
 ### Phase P3
 

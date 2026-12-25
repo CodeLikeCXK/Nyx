@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright (c) Microsoft. All rights reserved.
 // This code is licensed under the MIT License (MIT).
 // THIS CODE IS PROVIDED *AS IS* WITHOUT WARRANTY OF
@@ -245,6 +245,7 @@ namespace EngineTuning
 {
     void Initialize( void );
     void Update( float frameTime );
+    void BuildImGui( float x, float y, float w, float h );
     void Display( GraphicsContext& Context, float x, float y, float w, float h );
     bool IsFocused( void );
 

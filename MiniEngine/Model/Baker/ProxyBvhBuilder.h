@@ -95,7 +95,8 @@ namespace Renderer
             ProxySceneGeometry& outScene,
             uint32_t maxProxyTriangles = 250000u,
             uint32_t lmAtlasResolution = 512u,
-            bool buildRasterTriangles = true) const;
+            bool buildRasterTriangles = true,
+            float vlmMinAreaSqMeters = 0.0f) const;
 
         bool ExtractProxyLodFromMini(
             const std::wstring& miniPath,
@@ -107,7 +108,8 @@ namespace Renderer
             ProxySceneGeometry& outScene,
             uint32_t maxProxyTriangles = 400000u,
             uint32_t lmAtlasResolution = 2048u,
-            bool buildRasterTriangles = true) const;
+            bool buildRasterTriangles = true,
+            float vlmMinAreaSqMeters = 0.0f) const;
 
         bool Build4WideSahBlas(
             const std::vector<Bvh4Triangle>& triangles,

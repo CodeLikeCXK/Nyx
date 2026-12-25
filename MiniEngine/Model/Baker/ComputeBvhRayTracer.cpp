@@ -37,7 +37,7 @@ namespace Renderer
             return false;
 
         m_GpuCircuitBroken = false;
-        m_CurrentChunkRays = 32768u;
+        m_CurrentChunkRays = 16384u;
         m_LastChunkMs = 0.0;
 
         // Upload BLAS[0] to GPU when a D3D12 device is active for SM 6.2 Compute traversal.
@@ -118,7 +118,7 @@ namespace Renderer
         m_TlasNodes.clear();
         m_BlasList.clear();
         m_MaxRayCapacity = 0u;
-        m_CurrentChunkRays = 32768u;
+        m_CurrentChunkRays = 16384u;
         m_LastChunkMs = 0.0;
         m_GpuReady = false;
         m_GpuCircuitBroken = false;

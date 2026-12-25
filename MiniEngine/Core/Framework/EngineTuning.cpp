@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright (c) Microsoft. All rights reserved.
 // This code is licensed under the MIT License (MIT).
 // THIS CODE IS PROVIDED *AS IS* WITHOUT WARRANTY OF
@@ -703,7 +703,7 @@ void EngineTuning::Update( float frameTime )
 {
     (void)frameTime;
 
-    if (ImGuiManager::WantsCaptureKeyboard())
+    if (ImGuiManager::WantsTextInput())
         return;
 
     if (GameInput::IsFirstPressed(GameInput::kBackButton)
@@ -739,10 +739,8 @@ std::function<void(void*)> StartLoadFunc = StartLoad;
 static CallbackTrigger Load("Load Settings", StartLoadFunc, nullptr); 
 */
 
-void EngineTuning::Display( GraphicsContext& Context, float x, float y, float w, float h )
+void EngineTuning::BuildImGui( float x, float y, float w, float h )
 {
-    (void)Context;
-
     EngineProfiling::RenderImGui();
 
     static bool s_ShowDemoWindow = false;
@@ -771,6 +769,12 @@ void EngineTuning::Display( GraphicsContext& Context, float x, float y, float w,
 
     if (s_ShowDemoWindow)
         ImGui::ShowDemoWindow(&s_ShowDemoWindow);
+}
+
+void EngineTuning::Display( GraphicsContext& Context, float x, float y, float w, float h )
+{
+    (void)Context;
+    BuildImGui(x, y, w, h);
 }
 
 void EngineTuning::AddToVariableGraph( const string& path, EngineVar& var )

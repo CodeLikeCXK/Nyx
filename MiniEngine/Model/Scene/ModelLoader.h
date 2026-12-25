@@ -173,16 +173,50 @@ namespace Renderer
         GlobalStreamingContext& streamCtx
     );
 
-    bool ExtractGltfTextures( ModelData& model, const glTF::GltfAsset& asset );
-    bool BuildModel( ModelData& model, const glTF::GltfAsset& asset, GlobalStreamingContext& streamCtx, int sceneIdx = -1 );
-    bool SaveModel( const std::wstring& filePath, const ModelData& model, GlobalStreamingContext& streamCtx);
-
     struct ToasterCookOptions
     {
         float MinGeomError = 0.0f;
         float MinStaticVlmExtentMeters = 1.0f;
         bool EnableFineLodPruning = false;
+
+        // P2.5 Static Spatial Batching (0.0f = disabled)
+        float BatchCellSizeMeters = 0.0f;
+        uint32_t MaxBatchTriangles = 48000u;
+        uint32_t MaxSingleMeshTrianglesToBatch = 12000u;
+        uint32_t MaxInstanceCountToBatch = 64u;
+        float PreSimplifyRatio = 1.0f;
+
+        // P2.5 Lightweight Spatial HLOD
+        bool BuildHlod = false;
+        float HlodClusterCellSize = 24.0f;
+        uint32_t HlodTargetClusterTris = 10000u;
+        float HlodSwitchDistance = 70.0f;
+        float HlodHysteresis = 0.85f;
+        float HlodMaxSloppyErrorMeters = 0.08f;
+        bool HlodDryRunDagCut = false;
+        bool HlodNoSimplify = false;
+        float HlodCullDebrisDiagMeters = 0.0f; // 0 = disabled (strict proxy coverage contract)
+        bool HlodLockBorder = true;
+        bool HlodAllowSloppy = false;
+        float HlodMaxErrorMeters = 0.05f;
+        float HlodRayBiasMeters = 0.03f;
+        float HlodRayTMinMeters = 0.015f;
+        bool HlodTwoSidedBake = true;
+        bool HlodProtectUpperDome = true;
+        uint32_t HlodUpperRefineHops = 1u;
+        float HlodUpperDomeYMeters = 25.0f;
+        float HlodCoarseMinDiagMeters = 4.0f;
+        float HlodCoarseTriSizeMeters = 1.50f;
+        uint32_t HlodCoarseRefineMaxHops = 2u;
+        bool HlodProtectCoarseRefined = true;
+        std::wstring HlodOutputPath;           // Optional override for .hlod.bin output path
+        std::wstring OutputHlodSidecarPath;
     };
+
+    bool ExtractGltfTextures( ModelData& model, const glTF::GltfAsset& asset );
+    bool BuildModel( ModelData& model, const glTF::GltfAsset& asset, GlobalStreamingContext& streamCtx, int sceneIdx = -1 );
+    bool BuildModel( ModelData& model, const glTF::GltfAsset& asset, GlobalStreamingContext& streamCtx, const ToasterCookOptions& cookOpts, int sceneIdx = -1 );
+    bool SaveModel( const std::wstring& filePath, const ModelData& model, GlobalStreamingContext& streamCtx);
 
     uint32_t PruneFineLods(ModelData& modelData, float minGeomError);
     std::vector<uint8_t> ClassifyLightmapVsProbeInstances(

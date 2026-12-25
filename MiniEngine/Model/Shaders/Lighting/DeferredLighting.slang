@@ -94,14 +94,23 @@ ConstantBuffer<VlmConstants> g_VlmConstants;
 
 StructuredBuffer<float> g_Sh9ProbeGrid;
 
-struct ProbeGridConstants
+struct ProbeVolumeGpu
 {
     float3 GridOrigin;
-    uint ProbeCount;
+    uint ProbeOffset;
     float3 CellSpacing;
-    uint VisualizeSpheres;
+    uint ProbeCount;
     uint3 GridDim;
+    float Priority;
+};
+
+struct ProbeGridConstants
+{
+    uint VolumeCount;
+    uint TotalProbeCount;
+    uint VisualizeSpheres;
     float SphereRadius;
+    ProbeVolumeGpu Volumes[8];
 };
 
 ConstantBuffer<ProbeGridConstants> g_ProbeGridConstants;
@@ -292,7 +301,7 @@ bool SampleVlmSoftwareVt(
         return false;
 
     const float2 atlasUv = GetGBufferLMSRV()[dtId];
-    if (atlasUv.x <= 0.0f && atlasUv.y <= 0.0f)
+    if (atlasUv.x <= 0.0f)
         return false;
 
     const float dist = length(posW - ViewerPos);
@@ -420,7 +429,7 @@ bool SampleVlmSoftwareVt(
 
 float3 EvaluateSh9IrradianceOverPi(uint probeIdx, float3 n)
 {
-    const uint base = probeIdx * 31u;
+    const uint base = probeIdx * 32u;
     const float x = n.x;
     const float y = n.y;
     const float z = n.z;
@@ -449,19 +458,50 @@ float3 EvaluateSh9IrradianceOverPi(uint probeIdx, float3 n)
     return max(rad, float3(0.0f));
 }
 
-float3 SampleSh9ProbeGrid(float3 posW, float3 n)
+bool SampleSingleProbeVolume(
+    ProbeVolumeGpu vol,
+    float3 posW,
+    float3 n,
+    float3 geomN,
+    bool requireInside,
+    out float3 outIrr,
+    out float outSunVis,
+    out float outEdgeBlend)
 {
-    const uint3 dim = g_ProbeGridConstants.GridDim;
-    if (g_ProbeGridConstants.ProbeCount == 0u || dim.x == 0u || dim.y == 0u || dim.z == 0u)
-        return float3(0.0f);
+    outIrr = float3(0.0f);
+    outSunVis = 1.0f;
+    outEdgeBlend = 0.0f;
 
-    const float3 spacing = max(g_ProbeGridConstants.CellSpacing, float3(1e-4f));
-    const float3 gridCoord = (posW - g_ProbeGridConstants.GridOrigin) / spacing;
+    const uint3 dim = vol.GridDim;
+    if (vol.ProbeCount == 0u || dim.x == 0u || dim.y == 0u || dim.z == 0u)
+        return false;
+
+    const float3 spacing = max(vol.CellSpacing, float3(1e-4f));
+    const float minSpacing = min(spacing.x, min(spacing.y, spacing.z));
+    const float3 biasedPos = posW + geomN * (0.25f * minSpacing);
+    const float3 maxCell = float3(max(1u, dim.x) - 1u, max(1u, dim.y) - 1u, max(1u, dim.z) - 1u);
+    const float3 gridCoord = (biasedPos - vol.GridOrigin) / spacing;
+
+    if (requireInside)
+    {
+        if (any(gridCoord < float3(-0.35f, -0.35f, -0.35f)) || any(gridCoord > maxCell + float3(0.35f, 0.35f, 0.35f)))
+            return false;
+        const float3 edgeLo = saturate((gridCoord + 0.35f) / 1.0f);
+        const float3 edgeHi = saturate((maxCell + 0.35f - gridCoord) / 1.0f);
+        const float3 edge3 = min(edgeLo, edgeHi);
+        outEdgeBlend = min(edge3.x, min(edge3.y, edge3.z));
+    }
+    else
+    {
+        outEdgeBlend = 1.0f;
+    }
+
     const int3 baseCell = clamp(int3(floor(gridCoord)), int3(0, 0, 0), int3(dim) - int3(1, 1, 1));
     const int3 nextCell = min(baseCell + int3(1, 1, 1), int3(dim) - int3(1, 1, 1));
     const float3 fracCoord = saturate(gridCoord - float3(baseCell));
 
     float3 sumIrr = float3(0.0f);
+    float sumSunVis = 0.0f;
     float sumWeight = 0.0f;
     [unroll]
     for (uint corner = 0u; corner < 8u; ++corner)
@@ -470,11 +510,15 @@ float3 SampleSh9ProbeGrid(float3 posW, float3 n)
             ((corner & 1u) != 0u) ? nextCell.x : baseCell.x,
             ((corner & 2u) != 0u) ? nextCell.y : baseCell.y,
             ((corner & 4u) != 0u) ? nextCell.z : baseCell.z);
-        const uint pIdx = (c.z * dim.y + c.y) * dim.x + c.x;
-        if (pIdx >= g_ProbeGridConstants.ProbeCount)
+        const uint localIdx = (c.z * dim.y + c.y) * dim.x + c.x;
+        if (localIdx >= vol.ProbeCount)
             continue;
 
-        const uint pBase = pIdx * 31u;
+        const uint globalIdx = vol.ProbeOffset + localIdx;
+        if (globalIdx >= g_ProbeGridConstants.TotalProbeCount)
+            continue;
+
+        const uint pBase = globalIdx * 32u;
         const float validity = g_Sh9ProbeGrid[pBase + 3u];
         if (validity <= 0.01f)
             continue;
@@ -490,11 +534,89 @@ float3 SampleSh9ProbeGrid(float3 posW, float3 n)
         const float wz = ((corner & 4u) != 0u) ? fracCoord.z : (1.0f - fracCoord.z);
         const float w = (wx * wy * wz) * validity * max(hemi * hemi, 0.05f);
 
-        sumIrr += EvaluateSh9IrradianceOverPi(pIdx, n) * w;
+        sumIrr += EvaluateSh9IrradianceOverPi(globalIdx, n) * w;
+        sumSunVis += saturate(g_Sh9ProbeGrid[pBase + 31u]) * w;
         sumWeight += w;
     }
 
-    return (sumWeight > 1e-6f) ? (sumIrr / sumWeight) : float3(0.0f);
+    if (sumWeight <= 1e-6f)
+        return false;
+
+    outIrr = sumIrr / sumWeight;
+    outSunVis = sumSunVis / sumWeight;
+    return true;
+}
+
+bool SampleSh9ProbeVolumes(float3 posW, float3 n, float3 geomN, out float3 outIrr, out float outSunVis)
+{
+    outIrr = float3(0.0f);
+    outSunVis = 1.0f;
+    const uint volCount = min(g_ProbeGridConstants.VolumeCount, 8u);
+    if (g_ProbeGridConstants.TotalProbeCount == 0u || volCount == 0u)
+        return false;
+
+    float3 bestIrr = float3(0.0f);
+    float bestSunVis = 1.0f;
+    float bestPriority = -1e9f;
+    float bestBlend = 0.0f;
+    bool gotExtra = false;
+
+    [loop]
+    for (uint v = 1u; v < volCount; ++v)
+    {
+        ProbeVolumeGpu vol = g_ProbeGridConstants.Volumes[v];
+        float3 vIrr;
+        float vSunVis;
+        float vBlend;
+        if (SampleSingleProbeVolume(vol, posW, n, geomN, true, vIrr, vSunVis, vBlend))
+        {
+            if (vol.Priority >= bestPriority)
+            {
+                bestPriority = vol.Priority;
+                bestIrr = vIrr;
+                bestSunVis = vSunVis;
+                bestBlend = vBlend;
+                gotExtra = true;
+            }
+        }
+    }
+
+    // Early-out when fully inside a high-priority indoor volume (skips Volume 0 sampling completely).
+    if (gotExtra && bestBlend >= 0.999f)
+    {
+        outIrr = bestIrr;
+        outSunVis = bestSunVis;
+        return true;
+    }
+
+    float3 baseIrr = float3(0.0f);
+    float baseSunVis = 1.0f;
+    float baseBlend = 0.0f;
+    bool gotBase = SampleSingleProbeVolume(
+        g_ProbeGridConstants.Volumes[0], posW, n, geomN, false, baseIrr, baseSunVis, baseBlend);
+
+    if (gotExtra)
+    {
+        if (gotBase)
+        {
+            outIrr = lerp(baseIrr, bestIrr, bestBlend);
+            outSunVis = lerp(baseSunVis, bestSunVis, bestBlend);
+        }
+        else
+        {
+            outIrr = bestIrr;
+            outSunVis = bestSunVis;
+        }
+        return true;
+    }
+
+    if (gotBase)
+    {
+        outIrr = baseIrr;
+        outSunVis = baseSunVis;
+        return true;
+    }
+    return false;
 }
 #endif
 
@@ -530,7 +652,8 @@ void computeMain(
             viewMode == VIEW_MODE_SHOW_VLM_IRRADIANCE ||
             viewMode == VIEW_MODE_SHOW_VLM_SUN_VIS ||
             viewMode == VIEW_MODE_SHOW_SH9_PROBES ||
-            viewMode == VIEW_MODE_SHOW_VLM_PAGE_TABLE)
+            viewMode == VIEW_MODE_SHOW_VLM_PAGE_TABLE ||
+            viewMode == VIEW_MODE_SHOW_BAKED_AO)
         {
             if (depth == 0.0f)
             {
@@ -582,6 +705,9 @@ void computeMain(
                 viewMode == VIEW_MODE_SHOW_VLM_SUN_VIS ||
                 viewMode == VIEW_MODE_SHOW_VLM_PAGE_TABLE)
             {
+                const float2 gbufLmDbg = GetGBufferLMSRV()[DTid];
+                const bool hasHlodSunVisDbg = (gbufLmDbg.x == 0.0f && gbufLmDbg.y > 0.05f);
+                const float hlodSunVisDbg = saturate((gbufLmDbg.y - 0.1f) / 0.9f);
                 float3 vlmIrr;
                 float vlmSunVis;
                 float3 vlmDir;
@@ -590,7 +716,14 @@ void computeMain(
                 if (viewMode == VIEW_MODE_SHOW_VLM_IRRADIANCE)
                     colorAccum = float4(vlmHit ? vlmIrr : float3(0.55f, 0.05f, 0.55f), 1.0f);
                 else if (viewMode == VIEW_MODE_SHOW_VLM_SUN_VIS)
-                    colorAccum = float4(vlmHit ? float3(vlmSunVis, vlmSunVis, vlmSunVis) : float3(0.55f, 0.05f, 0.55f), 1.0f);
+                {
+                    if (vlmHit)
+                        colorAccum = float4(vlmSunVis, vlmSunVis, vlmSunVis, 1.0f);
+                    else if (hasHlodSunVisDbg)
+                        colorAccum = float4(hlodSunVisDbg, hlodSunVisDbg, hlodSunVisDbg, 1.0f);
+                    else
+                        colorAccum = float4(0.55f, 0.05f, 0.55f, 1.0f);
+                }
                 else
                 {
                     float3 mipTint = float3(0.55f, 0.05f, 0.55f);
@@ -608,11 +741,19 @@ void computeMain(
             }
             if (viewMode == VIEW_MODE_SHOW_SH9_PROBES)
             {
-                colorAccum = float4(SampleSh9ProbeGrid(posW, normal), 1.0f);
+                float3 probeDbgIrr;
+                float probeDbgSunVis;
+                bool pHit = SampleSh9ProbeVolumes(posW, normal, geometricNormal, probeDbgIrr, probeDbgSunVis);
+                colorAccum = float4(pHit ? probeDbgIrr : float3(0.55f, 0.05f, 0.55f), 1.0f);
                 sceneColor[DTid] = colorAccum;
                 return;
             }
 #endif
+            if (viewMode == VIEW_MODE_SHOW_BAKED_AO)
+            {
+                sceneColor[DTid] = float4(bakedAO, bakedAO, bakedAO, 1.0f);
+                return;
+            }
 
             SurfaceProperties Surface;
             Surface.N = normal;
@@ -624,18 +765,37 @@ void computeMain(
             Surface.alpha = roughness * roughness;
             Surface.alphaSqr = Surface.alpha * Surface.alpha;
 
+            // Micro-cavity AO derived from normal-map vs geometric normal deviation (free relief in Compatibility mode).
+            indirectAO *= lerp(0.75f, 1.0f, saturate(dot(normal, geometricNormal)));
+
             float3 vlmIrradiance = float3(0.0f);
             float vlmStaticVis = 1.0f;
             float3 vlmDirGrad = normal;
             bool vlmHit = false;
+            float3 probeIrr = float3(0.0f);
+            float probeSunVis = 1.0f;
+            bool probeHit = false;
+            bool hasHlodSunVis = false;
+            float hlodSunVis = 1.0f;
 #ifdef NYX_SM62_BINDLESS
-            if (g_DeferredLighting.LightingMode != 2u && g_VlmConstants.VlmLoaded != 0u)
+            const float2 gbufLm = GetGBufferLMSRV()[DTid];
+            if (g_DeferredLighting.LightingMode != 2u && g_VlmConstants.VlmLoaded != 0u && gbufLm.x > 0.0f)
             {
                 uint unusedResidentMip = 255u;
                 vlmHit = SampleVlmSoftwareVt(DTid, posW, geometricNormal, vlmIrradiance, vlmStaticVis, vlmDirGrad, unusedResidentMip);
             }
+            if (!vlmHit && gbufLm.x <= 0.0f && gbufLm.y > 0.05f)
+            {
+                hasHlodSunVis = true;
+                hlodSunVis = saturate((gbufLm.y - 0.1f) / 0.9f);
+            }
+            if (!vlmHit && g_DeferredLighting.LightingMode != 2u && g_ProbeGridConstants.TotalProbeCount > 0u)
+            {
+                probeHit = SampleSh9ProbeVolumes(posW, normal, geometricNormal, probeIrr, probeSunVis);
+            }
 #endif
 
+            float sunShadow = 1.0f;
             if (any(SunIntensity > 0.0f))
             {
                 float DynamicSunVis = 1.0f;
@@ -660,11 +820,21 @@ void computeMain(
 #endif
 
 #ifdef BAKED_LIGHTING
-                float StaticSunVis = vlmHit ? vlmStaticVis : ((g_DeferredLighting.LightingMode == 2u) ? 1.0f : saturate(bakedAO));
+                float StaticSunVis = 1.0f;
+                if (g_DeferredLighting.LightingMode == 2u)
+                    StaticSunVis = 1.0f;
+                else if (vlmHit)
+                    StaticSunVis = vlmStaticVis;
+                else if (hasHlodSunVis)
+                    StaticSunVis = hlodSunVis;
+                else if (probeHit)
+                    StaticSunVis = probeSunVis * saturate(bakedAO);
+                else
+                    StaticSunVis = saturate(bakedAO);
 #else
                 float StaticSunVis = 1.0f;
 #endif
-                float sunShadow = min(StaticSunVis, DynamicSunVis);
+                sunShadow = min(StaticSunVis, DynamicSunVis);
 
                 // TODO: specular aliasing, especially when roughness is near 0
                 colorAccum.rgb += ShadeDirectionalLight(Surface, SunDirection, sunShadow * SunIntensity);
@@ -696,14 +866,22 @@ void computeMain(
             }
 
 #ifdef NYX_SM62_BINDLESS
-            const bool hasBakedGi = (g_DeferredLighting.LightingMode != 2u) &&
-                (vlmHit || g_ProbeGridConstants.ProbeCount > 0u);
+            const bool hasBakedGi = (g_DeferredLighting.LightingMode != 2u) && (vlmHit || probeHit);
             if (hasBakedGi)
             {
-                const float3 indirectIrr = vlmHit ? vlmIrradiance : SampleSh9ProbeGrid(posW, normal);
+                float3 indirectIrr = probeIrr;
+                if (vlmHit)
+                {
+                    // Directional VLM relief: modulate baked irradiance using the stored Layer 1 dominant direction.
+                    const float dirN = 0.35f + 0.65f * saturate(dot(Surface.N, vlmDirGrad));
+                    const float dirG = max(0.35f + 0.65f * saturate(dot(geometricNormal, vlmDirGrad)), 0.15f);
+                    const float dirRelief = clamp(dirN / dirG, 0.55f, 1.45f);
+                    indirectIrr = vlmIrradiance * dirRelief;
+                }
                 const float irrLuma = dot(indirectIrr, float3(0.2126f, 0.7152f, 0.0722f));
+                const float specVis = saturate(0.03f + 0.97f * smoothstep(0.02f, 0.38f, irrLuma)) * lerp(0.35f, 1.0f, sunShadow);
                 colorAccum.rgb += Surface.c_diff * indirectIrr * indirectAO;
-                colorAccum.rgb += EvaluateIBLSpecular(Surface) * indirectAO * g_DeferredLighting.IBLIntensity * saturate(0.25f + 0.75f * irrLuma);
+                colorAccum.rgb += EvaluateIBLSpecular(Surface) * indirectAO * g_DeferredLighting.IBLIntensity * specVis;
             }
             else
             {

@@ -331,7 +331,7 @@ public:
                 depth * 2, "", child->m_Name.c_str(),
                 child->m_CpuTime.GetAvg(), child->m_CpuTime.GetLast(),
                 child->m_GpuTime.GetAvg(), child->m_GpuTime.GetLast());
-            if (depth < 3)
+            if (depth < 6)
                 DumpSummaryRecursive(child, depth + 1);
         }
     }
@@ -371,7 +371,14 @@ public:
 
     static float GetTotalCpuTime(void) { return s_TotalCpuTime.GetAvg(); }
     static float GetTotalGpuTime(void) { return s_TotalGpuTime.GetAvg(); }
+    static float GetLastTotalGpuTime(void) { return s_TotalGpuTime.GetLast(); }
     static float GetFrameDelta(void) { return s_FrameDelta.GetAvg(); }
+
+    static float FindBlockGpuTimeMs(const wstring& name)
+    {
+        const NestedTimingTree* node = FindNodeRecursive(&sm_RootScope, name);
+        return node != nullptr ? node->m_GpuTime.GetLast() : 0.0f;
+    }
 
     static const StatHistory& GetTotalCpuHistory(void) { return s_TotalCpuTime; }
     static const StatHistory& GetTotalGpuHistory(void) { return s_TotalGpuTime; }
@@ -391,6 +398,20 @@ public:
     bool IsGraphed(){ return m_IsGraphed;}
 
 private:
+
+    static const NestedTimingTree* FindNodeRecursive(const NestedTimingTree* node, const wstring& name)
+    {
+        if (node == nullptr)
+            return nullptr;
+        if (node != &sm_RootScope && node->m_Name == name)
+            return node;
+        for (const auto* child : node->m_Children)
+        {
+            if (const NestedTimingTree* found = FindNodeRecursive(child, name))
+                return found;
+        }
+        return nullptr;
+    }
 
     void RenderImGuiRow( int depth );
     void DeleteChildren( void )
@@ -468,6 +489,16 @@ namespace EngineProfiling
         return NestedTimingTree::GetTotalGpuTime();
     }
 
+    float GetLastTotalGpuTimeMs()
+    {
+        return NestedTimingTree::GetLastTotalGpuTime();
+    }
+
+    float GetBlockGpuTimeMs(const std::wstring& name)
+    {
+        return NestedTimingTree::FindBlockGpuTimeMs(name);
+    }
+
     void DumpStatsToStdout()
     {
         NestedTimingTree::DumpSummary();
@@ -477,8 +508,8 @@ namespace EngineProfiling
     {
         ImGuiIO& io = ImGui::GetIO();
         const float margin = 10.0f;
-        const float minWidth = 320.0f;
-        const float maxWidth = 480.0f;
+        const float minWidth = 400.0f;
+        const float maxWidth = 580.0f;
         const float rightWidth = std::min(maxWidth, std::max(minWidth, io.DisplaySize.x * 0.32f));
         const float graphHeight = std::min(180.0f, std::max(120.0f, io.DisplaySize.y * 0.18f));
         float rightX = io.DisplaySize.x - rightWidth - margin;
@@ -596,7 +627,7 @@ void NestedTimingTree::RenderImGuiRow( int depth )
     ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanFullWidth | ImGuiTreeNodeFlags_OpenOnArrow;
     if (m_Children.empty())
         flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
-    if (depth <= 1)
+    if (depth <= 3)
         flags |= ImGuiTreeNodeFlags_DefaultOpen;
 
     std::string label = Utility::WideStringToUTF8(m_Name);

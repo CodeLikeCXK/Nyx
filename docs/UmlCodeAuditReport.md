@@ -7,7 +7,7 @@
 | Check Category | Passed / Verified | Pending | Failed / Drift |
 | :--- | ---: | ---: | ---: |
 | **Baseline Spec Anchors** | 19 | 0 | 0 |
-| **Architecture Nodes (50)** | 48 | 2 | 0 |
+| **Architecture Nodes (54)** | 52 | 2 | 0 |
 | **Invariants (`INV-001`..`INV-009`)** | 9 | 0 | 0 |
 | **Forbidden Boundaries (`forbids` edges)** | 5 | 0 | 0 |
 
@@ -55,6 +55,7 @@ flowchart LR
         CsmShadowBackend["CsmShadowBackend (P1)"]
         Reconstruction["Reconstruction (P1)"]
         SpatialUpscalerBackend["SpatialUpscalerBackend (P1)"]
+        DualCurveLodConfig["DualCurveLodConfig (P2)"]
     end
     subgraph Model_Streaming_VT
         GeometryStreaming["GeometryStreaming (P1)"]
@@ -62,6 +63,7 @@ flowchart LR
         IVtSystem["IVtSystem (P1)"]
         FullHardwareVtSystem["FullHardwareVtSystem (P1)"]
         ToasterSoftwareVtSystem["ToasterSoftwareVtSystem (P1)"]
+        HlodRuntimeManager["HlodRuntimeManager (P2)"]
     end
     subgraph Model_BakedGI_Runtime
         VirtualLightmapSystem["VirtualLightmapSystem (P2)"]
@@ -80,6 +82,8 @@ flowchart LR
         VirtualLightmapBaker["VirtualLightmapBaker (P2)"]
         PathTracedProbeBaker["PathTracedProbeBaker (P2)"]
         MitsubaValidator["MitsubaValidator (P2)"]
+        StaticMeshBatcher["StaticMeshBatcher (P2)"]
+        HlodBuilder["HlodBuilder (P2)"]
     end
     classDef stVerified fill:#e8f5e9,stroke:#2e7d32,color:#1b5e20
     classDef stPending fill:#eceff1,stroke:#546e7a,color:#263238
@@ -134,6 +138,10 @@ flowchart LR
     class VirtualLightmapBaker stVerified
     class PathTracedProbeBaker stVerified
     class MitsubaValidator stVerified
+    class DualCurveLodConfig stVerified
+    class StaticMeshBatcher stVerified
+    class HlodBuilder stVerified
+    class HlodRuntimeManager stVerified
 ```
 
 ## 3. Invariant Verification (`INV-001`..`INV-009`)
@@ -207,3 +215,7 @@ flowchart LR
 | `VirtualLightmapBaker` | `P2` | `VERIFIED` | All checks satisfied |
 | `PathTracedProbeBaker` | `P2` | `VERIFIED` | All checks satisfied |
 | `MitsubaValidator` | `P2` | `VERIFIED` | All checks satisfied |
+| `DualCurveLodConfig` | `P2` | `VERIFIED` | All checks satisfied |
+| `StaticMeshBatcher` | `P2` | `VERIFIED` | All checks satisfied |
+| `HlodBuilder` | `P2` | `VERIFIED` | All checks satisfied |
+| `HlodRuntimeManager` | `P2` | `VERIFIED` | All checks satisfied |

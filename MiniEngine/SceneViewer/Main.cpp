@@ -17,6 +17,7 @@
 #include "GameInput.h"
 #include "glTF.h"
 #include "Renderer.h"
+#include "BfsIndirectDagCuller.h"
 #include "VirtualShadowMap.h"
 #include "CsmShadowBackend.h"
 #include "ImGuiManager.h"
@@ -32,6 +33,8 @@
 #include "IBL.h"
 #include "TextureConvert.h"
 #include "ModelInstanceManager.h"
+#include "HlodRuntimeManager.h"
+#include "StaticHlodRenderer.h"
 #include "GeometryStreaming.h"
 #include "GpuMemory.h"
 #include "TextureStreaming.h"
@@ -157,6 +160,7 @@ public:
     TemporalEffects::Mode GetTemporalMode() const override { return Reconstruction::GetStatus().actualMode; }
     void ReloadModel( const std::wstring& filePath, bool useOrbit, uint32_t instanceCount = 1 );
     void QueueModelReload( const std::wstring& filePath, bool useOrbit );
+    void QueueIblChange( int setIdx ) { m_IblChangePending = true; m_PendingIblIndex = setIdx; }
     void ApplyLightingPolicy();
     void SyncSunParamsToManifest();
 
@@ -182,6 +186,8 @@ private:
     int m_LoadDelayFrames = 0;
     bool m_PendingUseOrbit = false;
     std::wstring m_PendingModelPath;
+    bool m_IblChangePending = false;
+    int m_PendingIblIndex = -1;
     std::wstring m_AutoDumpGpuMemPath;
     uint32_t m_AutoDumpGpuMemDelayFrames = 0;
 
@@ -204,7 +210,55 @@ private:
     uint32_t m_SmokeFramesTarget = 0;
     uint32_t m_RenderedFrames = 0;
     std::chrono::steady_clock::time_point m_SmokeStartTime{};
+
+    uint32_t m_BenchWarmupFrames = 20u;
+    uint32_t m_BenchMeasureFrames = 0u;
+    std::string m_BenchCameraMode = "static";
+    bool m_BenchCameraWalk = false;
+    bool m_BenchCameraCourtyard = false;
+    bool m_HasCliCameraEye = false;
+    bool m_HasCliCameraAt = false;
+    Vector3 m_CliCameraEye = Vector3(kZero);
+    Vector3 m_CliCameraAt = Vector3(kZero);
+    float m_BenchWalkTime = 0.0f;
+    Vector3 m_BenchInitialEye = Vector3(kZero);
+    Vector3 m_BenchInitialForward = Vector3(0.0f, 0.0f, -1.0f);
+    Vector3 m_BenchInitialRight = Vector3(1.0f, 0.0f, 0.0f);
+    bool m_HasBenchInitialPose = false;
+    std::chrono::steady_clock::time_point m_LastBenchFrameEnd{};
+    bool m_HasLastBenchFrameEnd = false;
+    std::vector<float> m_BenchTotalGpuMs;
+    std::vector<float> m_BenchMainRenderMs;
+    std::vector<float> m_BenchRenderVisMs;
+    std::vector<float> m_BenchVisPass0Ms;
+    std::vector<float> m_BenchVisPass1Ms;
+    std::vector<float> m_BenchResolveMs;
+    std::vector<float> m_BenchWallMs;
 };
+
+namespace
+{
+    void ComputeMeanAndP95(const std::vector<float>& samples, float& outMean, float& outP95)
+    {
+        if (samples.empty())
+        {
+            outMean = 0.0f;
+            outP95 = 0.0f;
+            return;
+        }
+        double sum = 0.0;
+        for (float v : samples)
+            sum += static_cast<double>(v);
+        outMean = static_cast<float>(sum / static_cast<double>(samples.size()));
+
+        std::vector<float> sorted = samples;
+        std::sort(sorted.begin(), sorted.end());
+        const size_t idx = std::min(
+            sorted.size() - 1u,
+            static_cast<size_t>(std::ceil(static_cast<double>(sorted.size()) * 0.95)) - 1u);
+        outP95 = sorted[idx];
+    }
+}
 
 int wmain(int /*argc*/, wchar_t** /*argv*/)
 {
@@ -252,18 +306,8 @@ CallbackTrigger g_SyncSunToManifest("Viewer/Lighting/Sync Sun To Manifest", [](v
 
 void ChangeIBLSet(EngineVar::ActionType)
 {
-	int setIdx = g_IBLSet - 1;
-    if (setIdx < 0)
-    {
-        IBL::ChangeIBL(nullptr);
-    }
-    else
-    {
-        auto IBLHDRITexture = g_IBLHDRITextures[setIdx];
-        IBL::ChangeIBL(IBLHDRITexture);
-    }
-
-    Renderer::SetIBLTextures();
+    if (g_SceneViewer != nullptr)
+        g_SceneViewer->QueueIblChange(g_IBLSet - 1);
 }
 
 void ChangeIBLBias(EngineVar::ActionType)
@@ -597,8 +641,37 @@ void SceneViewer::ReloadModel(const std::wstring& filePath, bool useOrbit, uint3
     const float halfX = std::max(static_cast<float>(sceneHalfExtents.GetX()), 5.f);
     const float halfZ = std::max(static_cast<float>(sceneHalfExtents.GetZ()), 5.f);
     const Vector3 cornerCenter = sceneCenter + Vector3(halfX, 0.0f, halfZ);
-    const Vector3 eye = cornerCenter + std::max((float)model->m_BoundingSphere.GetRadius()* 0.4f, 5.f) * Normalize(Vector3(0.5f, 0.2f, 0.0f));
-    m_Camera.SetEyeAtUp(eye, sceneCenter, Vector3(kYUnitVector));
+    Vector3 eye = cornerCenter + std::max((float)model->m_BoundingSphere.GetRadius()* 0.4f, 5.f) * Normalize(Vector3(0.5f, 0.2f, 0.0f));
+    Vector3 lookAt = sceneCenter;
+    if (m_BenchCameraCourtyard)
+    {
+        const float halfY = std::max(static_cast<float>(sceneHalfExtents.GetY()), 2.0f);
+        if (halfX >= halfZ)
+        {
+            eye = sceneCenter + Vector3(halfX * 0.28f, halfY * 0.12f, 0.0f);
+            lookAt = sceneCenter + Vector3(-halfX * 0.20f, halfY * 0.08f, 0.0f);
+        }
+        else
+        {
+            eye = sceneCenter + Vector3(0.0f, halfY * 0.12f, halfZ * 0.28f);
+            lookAt = sceneCenter + Vector3(0.0f, halfY * 0.08f, -halfZ * 0.20f);
+        }
+    }
+    if (m_HasCliCameraEye)
+        eye = m_CliCameraEye;
+    if (m_HasCliCameraAt)
+        lookAt = m_CliCameraAt;
+    m_Camera.SetEyeAtUp(eye, lookAt, Vector3(kYUnitVector));
+    m_BenchInitialEye = eye;
+    Vector3 initFwd = m_Camera.GetForwardVec();
+    Vector3 flatFwd(initFwd.GetX(), 0.0f, initFwd.GetZ());
+    if (Length(flatFwd) > 1e-4f)
+        m_BenchInitialForward = Normalize(flatFwd);
+    else
+        m_BenchInitialForward = Vector3(0.0f, 0.0f, -1.0f);
+    m_BenchInitialRight = Normalize(Cross(m_BenchInitialForward, Vector3(kYUnitVector)));
+    m_HasBenchInitialPose = true;
+    m_BenchWalkTime = 0.0f;
 
     const float farClip = std::clamp(ModelInstanceManager::GetInstanceDistributionRadius(), 1000.0f, 100000.0f);
     m_Camera.SetZRange(0.01f, farClip);
@@ -651,6 +724,29 @@ void SceneViewer::Startup( void )
     g_SceneViewer = this;
     
     Renderer::Initialize();
+    {
+        int nodeHzbOverride = -1;
+        int meshletHzbOverride = -1;
+        int debugStatsOverride = -1;
+        int lodBeforeHzbOverride = -1;
+        int pass1MaskOverride = -1;
+        int tieredCullOverride = -1;
+        uint32_t cliVal = 0u;
+        if (CommandLineArgs::GetInteger(L"nodeHzb", cliVal))
+            nodeHzbOverride = (cliVal != 0u) ? 1 : 0;
+        if (CommandLineArgs::GetInteger(L"meshletHzb", cliVal))
+            meshletHzbOverride = (cliVal != 0u) ? 1 : 0;
+        if (CommandLineArgs::GetInteger(L"debugStats", cliVal))
+            debugStatsOverride = (cliVal != 0u) ? 1 : 0;
+        if (CommandLineArgs::GetInteger(L"lodBeforeHzb", cliVal))
+            lodBeforeHzbOverride = (cliVal != 0u) ? 1 : 0;
+        if (CommandLineArgs::GetInteger(L"pass1Mask", cliVal))
+            pass1MaskOverride = (cliVal != 0u) ? 1 : 0;
+        if (CommandLineArgs::GetInteger(L"tieredCull", cliVal))
+            tieredCullOverride = (cliVal != 0u) ? 1 : 0;
+        Renderer::BfsIndirectDagCuller::SetCliOverrides(
+            nodeHzbOverride, meshletHzbOverride, debugStatsOverride, lodBeforeHzbOverride, pass1MaskOverride, tieredCullOverride);
+    }
     ApplyLightingPolicy();
 
     LoadIBLHDRITextures();
@@ -680,6 +776,18 @@ void SceneViewer::Startup( void )
     if (CommandLineArgs::GetInteger(L"prebuiltOnly", prebuiltOnlyValue))
         m_PrebuiltOnly = prebuiltOnlyValue != 0;
 
+    uint32_t disableHlodValue = 0;
+    if (CommandLineArgs::GetInteger(L"disableHlod", disableHlodValue) && disableHlodValue != 0u)
+        HlodRuntimeManager::SetCliDisabled(true);
+
+    uint32_t hlodBindlessValue = 0;
+    if (CommandLineArgs::GetInteger(L"hlodBindless", hlodBindlessValue))
+        StaticHlodRenderer::SetUseBindlessMaterials(hlodBindlessValue != 0u);
+
+    uint32_t hlodBindlessOrmValue = 0;
+    if (CommandLineArgs::GetInteger(L"hlodBindlessOrm", hlodBindlessOrmValue))
+        StaticHlodRenderer::SetUseBindlessOrm(hlodBindlessOrmValue != 0u);
+
     std::wstring lightingModeArg;
     if (CommandLineArgs::GetString(L"lightingMode", lightingModeArg))
     {
@@ -705,6 +813,52 @@ void SceneViewer::Startup( void )
         m_RenderedFrames = 0;
         m_SmokeStartTime = std::chrono::steady_clock::now();
     }
+
+    uint32_t benchWarmup = 20u;
+    if (CommandLineArgs::GetInteger(L"benchWarmup", benchWarmup))
+        m_BenchWarmupFrames = benchWarmup;
+
+    uint32_t benchFrames = 0u;
+    if (CommandLineArgs::GetInteger(L"benchFrames", benchFrames) && benchFrames > 0u && m_SmokeFramesTarget == 0u)
+    {
+        m_BenchMeasureFrames = benchFrames;
+        m_SmokeFramesTarget = m_BenchWarmupFrames + m_BenchMeasureFrames;
+        m_RenderedFrames = 0u;
+        m_SmokeStartTime = std::chrono::steady_clock::now();
+        m_BenchTotalGpuMs.reserve(benchFrames);
+        m_BenchMainRenderMs.reserve(benchFrames);
+        m_BenchRenderVisMs.reserve(benchFrames);
+        m_BenchVisPass0Ms.reserve(benchFrames);
+        m_BenchVisPass1Ms.reserve(benchFrames);
+        m_BenchResolveMs.reserve(benchFrames);
+        m_BenchWallMs.reserve(benchFrames);
+    }
+
+    std::wstring benchCamArg;
+    if (CommandLineArgs::GetString(L"benchCamera", benchCamArg))
+    {
+        std::wstring lower = benchCamArg;
+        std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+        m_BenchCameraWalk = (lower == L"walk");
+        m_BenchCameraCourtyard = (lower == L"courtyard");
+        m_BenchCameraMode = m_BenchCameraWalk ? "walk" : (m_BenchCameraCourtyard ? "courtyard" : "static");
+    }
+
+    auto parseVec3Arg = [](const wchar_t* argName, Vector3& outVec) -> bool
+    {
+        std::wstring str;
+        if (!CommandLineArgs::GetString(argName, str) || str.empty())
+            return false;
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        if (swscanf_s(str.c_str(), L"%f,%f,%f", &x, &y, &z) == 3)
+        {
+            outVec = Vector3(x, y, z);
+            return true;
+        }
+        return false;
+    };
+    m_HasCliCameraEye = parseVec3Arg(L"cameraEye", m_CliCameraEye);
+    m_HasCliCameraAt = parseVec3Arg(L"cameraAt", m_CliCameraAt);
 
     if (CommandLineArgs::GetString(L"model", gltfFileName))
         ReloadModel(gltfFileName, false, instanceCount);
@@ -746,6 +900,12 @@ void SceneViewer::Update( float deltaT )
     else if (GameInput::IsFirstPressed(GameInput::kRShoulder))
         DebugZoom.Increment();
 
+    if (!ImGuiManager::WantsTextInput())
+    {
+        if (GameInput::IsFirstPressed(GameInput::kKey_f7))
+            EngineProfiling::ToggleProfiler();
+    }
+
     if (!ImGuiManager::WantsCaptureKeyboard())
     {
         if (GameInput::IsFirstPressed(GameInput::kKey_lbracket))
@@ -764,10 +924,20 @@ void SceneViewer::Update( float deltaT )
         {
             Lighting::ShowSh9ProbeSpheres.Bang();
         }
-        else if (GameInput::IsFirstPressed(GameInput::kKey_f7))
+        else if (GameInput::IsFirstPressed(GameInput::kKey_f8))
         {
-            EngineProfiling::ToggleProfiler();
+            Reconstruction::CycleToasterResolutionPreset();
         }
+    }
+
+    if (m_IblChangePending)
+    {
+        if (m_PendingIblIndex < 0 || m_PendingIblIndex >= static_cast<int>(g_IBLHDRITextures.size()))
+            IBL::ChangeIBL(nullptr);
+        else
+            IBL::ChangeIBL(g_IBLHDRITextures[m_PendingIblIndex]);
+        Renderer::SetIBLTextures();
+        m_IblChangePending = false;
     }
 
     if (m_LoadPending)
@@ -793,7 +963,29 @@ void SceneViewer::Update( float deltaT )
 
     const FrameResolution& resolution = Display::GetFrameResolution();
     m_Camera.SetAspectRatio(static_cast<float>(resolution.outputSize.height) / resolution.outputSize.width);
-    if (g_LockCamera)
+    if (m_BenchMeasureFrames > 0u && m_HasBenchInitialPose)
+    {
+        if (m_CameraController) m_CameraController->ResetMomentum();
+        if (m_BenchCameraWalk)
+        {
+            // Deterministic 5 m/s walk path (fixed 1/30 s step so A/B runs visit identical poses).
+            m_BenchWalkTime += (1.0f / 30.0f);
+            constexpr float kWalkSpeedMps = 5.0f;
+            constexpr float kMaxExcursion = 15.0f;
+            const float cycle = std::fmod(m_BenchWalkTime * kWalkSpeedMps, kMaxExcursion * 2.0f);
+            const float fwdDist = (cycle <= kMaxExcursion) ? cycle : (kMaxExcursion * 2.0f - cycle);
+            const float strafe = 2.0f * std::sin(m_BenchWalkTime * 0.7f);
+            const float yawRad = (18.0f * 3.14159265f / 180.0f) * std::sin(m_BenchWalkTime * 0.55f);
+
+            const Vector3 newEye = m_BenchInitialEye + m_BenchInitialForward * fwdDist + m_BenchInitialRight * strafe;
+            const Vector3 lookDir = Normalize(
+                m_BenchInitialForward * std::cos(yawRad) + m_BenchInitialRight * std::sin(yawRad));
+            m_Camera.SetPosition(newEye);
+            m_Camera.SetLookDirection(lookDir, Vector3(kYUnitVector));
+        }
+        m_Camera.Update();
+    }
+    else if (g_LockCamera)
     {
         if (m_CameraController) m_CameraController->ResetMomentum();
         m_Camera.Update();
@@ -831,6 +1023,7 @@ void SceneViewer::Update( float deltaT )
     m_MainScissor.right = (LONG)resolution.renderSize.width;
     m_MainScissor.bottom = (LONG)resolution.renderSize.height;
 
+    GeometryStreaming::SetCameraPosition(m_Camera.GetPosition());
 	GeometryStreaming::Update(TemporalEffects::GetFrameIndex());
 }
 
@@ -1001,6 +1194,7 @@ void SceneViewer::RenderScene( void )
 
         {
             Renderer::UpdateGlobalDescriptors();
+            HlodRuntimeManager::Update(gfxContext, m_Camera.GetPosition());
 
             // Legacy local-light grid path disabled until Mega Lights replaces it.
             // Lighting::FillLightGrid(gfxContext, m_Camera, mainView);
@@ -1012,7 +1206,7 @@ void SceneViewer::RenderScene( void )
 
             TextureStreaming::BeginSceneFeedbackCapture(gfxContext);
 
-            Renderer::RenderVisibility(gfxContext, mainView, frameConstants);
+            Renderer::RenderVisibility(gfxContext, mainView, frameConstants, /*deferFinalHzb=*/true);
 
             if (useVsm)
             {
@@ -1022,6 +1216,10 @@ void SceneViewer::RenderScene( void )
             }
 
             Renderer::ResolveVBufferToGBuffer(gfxContext, mainView, frameConstants);
+
+            const bool drewStaticHlod = StaticHlodRenderer::RenderToGBuffer(gfxContext, mainView, frameConstants);
+
+            Renderer::FinalizeSceneHZB(gfxContext, mainView, drewStaticHlod);
 
             if (useVsm)
             {
@@ -1034,20 +1232,13 @@ void SceneViewer::RenderScene( void )
                     bool hasDynamic = (Renderer::GetViewMode() == 10u);
                     if (!hasDynamic)
                     {
-                        if (m_HasManifest && !m_Manifest.StaticInstanceFlags.empty())
+                        hasDynamic = ModelInstanceManager::HasObjectMotion();
+                        if (!hasDynamic)
                         {
-                            for (uint8_t isStatic : m_Manifest.StaticInstanceFlags)
+                            if (const Model* srcModel = ModelInstanceManager::GetSourceModel())
                             {
-                                if (isStatic == 0u)
-                                {
-                                    hasDynamic = true;
-                                    break;
-                                }
+                                hasDynamic = (srcModel->m_NumJoints > 0u);
                             }
-                        }
-                        else
-                        {
-                            hasDynamic = ModelInstanceManager::HasObjectMotion();
                         }
                     }
                     csmBackend->SetHasDynamicCasters(hasDynamic);
@@ -1141,25 +1332,120 @@ void SceneViewer::RenderScene( void )
     }
 
     ++m_RenderedFrames;
+    const auto nowBench = std::chrono::steady_clock::now();
+    if (m_BenchMeasureFrames > 0u && m_RenderedFrames > m_BenchWarmupFrames && m_RenderedFrames <= m_SmokeFramesTarget)
+    {
+        const float wallMs = m_HasLastBenchFrameEnd
+            ? static_cast<float>(std::chrono::duration<double, std::milli>(nowBench - m_LastBenchFrameEnd).count())
+            : 0.0f;
+        if (m_HasLastBenchFrameEnd)
+            m_BenchWallMs.push_back(wallMs);
+        m_BenchTotalGpuMs.push_back(EngineProfiling::GetLastTotalGpuTimeMs());
+        m_BenchMainRenderMs.push_back(EngineProfiling::GetBlockGpuTimeMs(L"Main Render"));
+        m_BenchRenderVisMs.push_back(EngineProfiling::GetBlockGpuTimeMs(L"Renderer::RenderVisibility"));
+        m_BenchVisPass0Ms.push_back(EngineProfiling::GetBlockGpuTimeMs(L"Vis Pass 0"));
+        m_BenchVisPass1Ms.push_back(EngineProfiling::GetBlockGpuTimeMs(L"Vis Pass 1"));
+        m_BenchResolveMs.push_back(EngineProfiling::GetBlockGpuTimeMs(L"Renderer::ResolveVBufferToGBuffer"));
+        const uint32_t sampleIdx = static_cast<uint32_t>(m_BenchTotalGpuMs.size());
+        if (sampleIdx % 30u == 0u || sampleIdx == m_BenchMeasureFrames)
+        {
+            const auto vgTel = GeometryStreaming::GetStats();
+            Utility::Printf(
+                "[Bench-VG] f=%u res=%u/%u (soft=%u hard=%u) pend=%u q=%u evictable=%u evict=%u(tot=%u) lod=%.2f(tgt=%.2f soft=%.2f mem=%.2f)\n",
+                sampleIdx,
+                vgTel.ResidentSlots, vgTel.CapacitySlots,
+                vgTel.SoftBudgetSlots, vgTel.HardBudgetSlots,
+                vgTel.PendingIoPages, vgTel.QueuedPages,
+                vgTel.EvictablePages, vgTel.EvictedLastFrame, vgTel.EvictedTotal,
+                vgTel.AdaptiveLodScale, vgTel.TargetSoftLodScale, vgTel.ActualSoftLodScale, vgTel.PressureBiasScale);
+        }
+    }
+    m_LastBenchFrameEnd = nowBench;
+    m_HasLastBenchFrameEnd = true;
+
     if (m_SmokeFramesTarget > 0u && m_RenderedFrames == m_SmokeFramesTarget)
     {
         const auto elapsedMs = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - m_SmokeStartTime).count();
+            nowBench - m_SmokeStartTime).count();
         const double avgMs = elapsedMs / static_cast<double>(m_RenderedFrames);
         const Graphics::DeviceCaps& caps = Graphics::GetDeviceCaps();
-        const FrameResolution& frameRes = Display::GetFrameResolution();
+        const FrameResolution& smokeFrameRes = Display::GetFrameResolution();
         Utility::Printf(
             "[SceneViewer Smoke] tier=%s sm=0x%X mode=%s render=%ux%u output=%ux%u frames=%u avgMs=%.2f gpuAvgMs=%.2f\n",
             Graphics::FeatureTierToString(caps.Tier),
             static_cast<unsigned>(caps.HighestShaderModel),
             Renderer::LightingModeToString(m_LightingPolicy.GetEffectiveMode()),
-            frameRes.renderSize.width,
-            frameRes.renderSize.height,
-            frameRes.outputSize.width,
-            frameRes.outputSize.height,
+            smokeFrameRes.renderSize.width,
+            smokeFrameRes.renderSize.height,
+            smokeFrameRes.outputSize.width,
+            smokeFrameRes.outputSize.height,
             m_RenderedFrames,
             avgMs,
             EngineProfiling::GetTotalGpuTimeMs());
+
+        if (m_BenchMeasureFrames > 0u)
+        {
+            float gpuMean = 0.0f, gpuP95 = 0.0f;
+            float mainMean = 0.0f, mainP95 = 0.0f;
+            float visMean = 0.0f, visP95 = 0.0f;
+            float p0Mean = 0.0f, p0P95 = 0.0f;
+            float p1Mean = 0.0f, p1P95 = 0.0f;
+            float resMean = 0.0f, resP95 = 0.0f;
+            float wallMean = 0.0f, wallP95 = 0.0f;
+            ComputeMeanAndP95(m_BenchTotalGpuMs, gpuMean, gpuP95);
+            ComputeMeanAndP95(m_BenchMainRenderMs, mainMean, mainP95);
+            ComputeMeanAndP95(m_BenchRenderVisMs, visMean, visP95);
+            ComputeMeanAndP95(m_BenchVisPass0Ms, p0Mean, p0P95);
+            ComputeMeanAndP95(m_BenchVisPass1Ms, p1Mean, p1P95);
+            ComputeMeanAndP95(m_BenchResolveMs, resMean, resP95);
+            ComputeMeanAndP95(m_BenchWallMs, wallMean, wallP95);
+
+            Utility::Printf(
+                "[Bench] cam=%s nodeHzb=%d meshletHzb=%d debugStats=%d lodFirst=%d p1Mask=%d tiered=%d eye=(%.1f,%.1f,%.1f) warmup=%u samples=%zu\n",
+                m_BenchCameraMode.c_str(),
+                Renderer::BfsIndirectDagCuller::IsNodeHzbEnabled() ? 1 : 0,
+                Renderer::BfsIndirectDagCuller::IsMeshletHzbEnabled() ? 1 : 0,
+                Renderer::BfsIndirectDagCuller::IsDebugStatsEnabled() ? 1 : 0,
+                Renderer::BfsIndirectDagCuller::IsLodBeforeHzbEnabled() ? 1 : 0,
+                Renderer::BfsIndirectDagCuller::IsPass1MaskEnabled() ? 1 : 0,
+                Renderer::BfsIndirectDagCuller::IsTieredCullEnabled() ? 1 : 0,
+                static_cast<float>(m_BenchInitialEye.GetX()),
+                static_cast<float>(m_BenchInitialEye.GetY()),
+                static_cast<float>(m_BenchInitialEye.GetZ()),
+                m_BenchWarmupFrames,
+                m_BenchTotalGpuMs.size());
+            Utility::Printf(
+                "[Bench] TotalGPU=%.2f/%.2f | MainRender=%.2f/%.2f | RenderVis=%.2f/%.2f | P0=%.2f/%.2f | P1=%.2f/%.2f | Resolve=%.2f/%.2f | Wall=%.2f/%.2f ms (mean/p95)\n",
+                gpuMean, gpuP95, mainMean, mainP95, visMean, visP95, p0Mean, p0P95, p1Mean, p1P95, resMean, resP95, wallMean, wallP95);
+
+            const auto visStats = Renderer::GetLastVisCullStats();
+            if (visStats.Valid)
+            {
+                const uint32_t totalOpq = visStats.Pass0OpaqueMeshlets + visStats.Pass1OpaqueMeshlets;
+                const uint32_t totalSpec = visStats.Pass0AlphaMeshlets + visStats.Pass1AlphaMeshlets;
+                Utility::Printf(
+                    "[Bench] VisMeshlets: Opq=%u (P0=%u+P1=%u) | Spec=%u (P0=%u+P1=%u) | CandGrp=%u+%u | Nodes=%u+%u\n",
+                    totalOpq, visStats.Pass0OpaqueMeshlets, visStats.Pass1OpaqueMeshlets,
+                    totalSpec, visStats.Pass0AlphaMeshlets, visStats.Pass1AlphaMeshlets,
+                    visStats.Pass0CandidateGroups, visStats.Pass1CandidateGroups,
+                    visStats.Pass0NodesWritten, visStats.Pass1NodesWritten);
+                Utility::Printf(
+                    "[Bench] Overflows: Opq=%u Spec=%u Cand=%u Nodes=%u\n",
+                    visStats.OverflowOpaque, visStats.OverflowSpecial,
+                    visStats.OverflowCandidates, visStats.OverflowNodes);
+                if (visStats.DebugStatsEnabled)
+                {
+                    Utility::Printf(
+                        "[Bench] MeshletCats: 1S-Opq=%u | 2S-Opq=%u | Mirr=%u | AlphaT=%u\n",
+                        visStats.OpaqueSingleSided, visStats.OpaqueTwoSided,
+                        visStats.MirroredMeshlets, visStats.AlphaTestMeshlets);
+                    Utility::Printf(
+                        "[Bench] TriHist: <=16=%u | 17-32=%u | 33-64=%u | 65-84=%u\n",
+                        visStats.TriHist[0], visStats.TriHist[1],
+                        visStats.TriHist[2], visStats.TriHist[3]);
+                }
+            }
+        }
         EngineProfiling::DumpStatsToStdout();
     }
 }
@@ -1509,6 +1795,13 @@ void SceneViewer::RenderUI( GraphicsContext& context )
                 ImGui::EndTable();
             }
             ImGui::PopStyleVar();
+            ImGui::TextColored(
+                mutedColor,
+                "VG-Telem: soft/hard=%u/%u q=%u pend=%u evictable=%u evict=%u(tot=%u) lod=%.2f(tgt=%.2f,mem=%.2f)",
+                vg.SoftBudgetSlots, vg.HardBudgetSlots,
+                vg.QueuedPages, vg.PendingIoPages,
+                vg.EvictablePages, vg.EvictedLastFrame, vg.EvictedTotal,
+                vg.AdaptiveLodScale, vg.TargetSoftLodScale, vg.PressureBiasScale);
 
             const FrameResolution& res = Display::GetFrameResolution();
             const uint32_t probeCount = (m_ProbeVolumeSystem.IsLoaded() && m_ProbeVolumeSystem.GetIrradianceGrid())
@@ -1516,18 +1809,93 @@ void SceneViewer::RenderUI( GraphicsContext& context )
                 : 0u;
             const uint32_t activeViewMode = Renderer::GetViewMode();
             const char* activeViewLabel = Renderer::GetViewModeLabel(activeViewMode);
+            const auto hlodStats = HlodRuntimeManager::GetStats();
+            const auto staticHlodStats = StaticHlodRenderer::GetStats();
             ImGui::Separator();
-            ImGui::TextColored(
-                (activeViewMode != 0u) ? warnColor : mutedColor,
-                "GI: %s | View: %s (%u) | VLM: %s | SH9: %u | %ux%u -> %ux%u",
-                Renderer::LightingModeToString(m_LightingPolicy.GetEffectiveMode()),
-                activeViewLabel,
-                activeViewMode,
-                m_VirtualLightmapSystem.IsLoaded() ? "ready" : "none",
-                probeCount,
-                res.renderSize.width, res.renderSize.height,
-                res.outputSize.width, res.outputSize.height);
-            ImGui::TextColored(mutedColor, "Keys: [/] View | 0 Lit | F5 GI | F6 Probes | F7 Prof | Backspace Menu");
+            if (staticHlodStats.Loaded && hlodStats.TotalClusters > 0u)
+            {
+                ImGui::TextColored(
+                    (activeViewMode != 0u) ? warnColor : mutedColor,
+                    "GI: %s | View: %s (%u) | VLM: %s | SH9: %u | SHLOD: %u/%u/%u (%uk tris) | %ux%u -> %ux%u",
+                    Renderer::LightingModeToString(m_LightingPolicy.GetEffectiveMode()),
+                    activeViewLabel,
+                    activeViewMode,
+                    m_VirtualLightmapSystem.IsLoaded() ? "ready" : "none",
+                    probeCount,
+                    staticHlodStats.DrawnClusters,
+                    staticHlodStats.ActiveClusters,
+                    hlodStats.TotalClusters,
+                    staticHlodStats.DrawnTriangles / 1000u,
+                    res.renderSize.width, res.renderSize.height,
+                    res.outputSize.width, res.outputSize.height);
+            }
+            else if (hlodStats.Loaded && hlodStats.TotalClusters > 0u)
+            {
+                ImGui::TextColored(
+                    (activeViewMode != 0u) ? warnColor : mutedColor,
+                    "GI: %s | View: %s (%u) | VLM: %s | SH9: %u | HLOD: %u/%u | %ux%u -> %ux%u",
+                    Renderer::LightingModeToString(m_LightingPolicy.GetEffectiveMode()),
+                    activeViewLabel,
+                    activeViewMode,
+                    m_VirtualLightmapSystem.IsLoaded() ? "ready" : "none",
+                    probeCount,
+                    hlodStats.ActiveHlodClusters,
+                    hlodStats.TotalClusters,
+                    res.renderSize.width, res.renderSize.height,
+                    res.outputSize.width, res.outputSize.height);
+            }
+            else
+            {
+                ImGui::TextColored(
+                    (activeViewMode != 0u) ? warnColor : mutedColor,
+                    "GI: %s | View: %s (%u) | VLM: %s | SH9: %u | %ux%u -> %ux%u",
+                    Renderer::LightingModeToString(m_LightingPolicy.GetEffectiveMode()),
+                    activeViewLabel,
+                    activeViewMode,
+                    m_VirtualLightmapSystem.IsLoaded() ? "ready" : "none",
+                    probeCount,
+                    res.renderSize.width, res.renderSize.height,
+                    res.outputSize.width, res.outputSize.height);
+            }
+            const auto visStats = Renderer::GetLastVisCullStats();
+            if (visStats.Valid)
+            {
+                const uint32_t totalOpq = visStats.Pass0OpaqueMeshlets + visStats.Pass1OpaqueMeshlets;
+                const uint32_t totalSpec = visStats.Pass0AlphaMeshlets + visStats.Pass1AlphaMeshlets;
+                ImGui::TextColored(mutedColor,
+                    "VisMeshlets: Opq %.1fk (P0 %.1fk+P1 %.1fk) | Spec %.1fk (P0 %.1fk+P1 %.1fk) | CandGrp %u+%u",
+                    totalOpq / 1000.0f, visStats.Pass0OpaqueMeshlets / 1000.0f, visStats.Pass1OpaqueMeshlets / 1000.0f,
+                    totalSpec / 1000.0f, visStats.Pass0AlphaMeshlets / 1000.0f, visStats.Pass1AlphaMeshlets / 1000.0f,
+                    visStats.Pass0CandidateGroups, visStats.Pass1CandidateGroups);
+                if (visStats.DebugStatsEnabled)
+                {
+                    ImGui::TextColored(mutedColor,
+                        "MeshletCats: 1S-Opq %.1fk | 2S-Opq %.1fk | Mirr %.1fk | AlphaT %.1fk",
+                        visStats.OpaqueSingleSided / 1000.0f,
+                        visStats.OpaqueTwoSided / 1000.0f,
+                        visStats.MirroredMeshlets / 1000.0f,
+                        visStats.AlphaTestMeshlets / 1000.0f);
+                    ImGui::TextColored(mutedColor,
+                        "TriHist: <=16:%.1fk | 17-32:%.1fk | 33-64:%.1fk | 65-84:%.1fk",
+                        visStats.TriHist[0] / 1000.0f,
+                        visStats.TriHist[1] / 1000.0f,
+                        visStats.TriHist[2] / 1000.0f,
+                        visStats.TriHist[3] / 1000.0f);
+                }
+                else
+                {
+                    ImGui::TextColored(mutedColor, "DebugStats: off (Renderer/BFS/Enable Debug Stats)");
+                }
+                if (visStats.OverflowOpaque > 0u || visStats.OverflowSpecial > 0u ||
+                    visStats.OverflowCandidates > 0u || visStats.OverflowNodes > 0u)
+                {
+                    ImGui::TextColored(alertColor,
+                        "OVERFLOW! Opq:%u Spec:%u Cand:%u Nodes:%u",
+                        visStats.OverflowOpaque, visStats.OverflowSpecial,
+                        visStats.OverflowCandidates, visStats.OverflowNodes);
+                }
+            }
+            ImGui::TextColored(mutedColor, "Keys: [/] View | 0 Lit | F5 GI | F6 Probes | F7 Prof | F8 Res | Backspace Menu");
             if (!m_LightingPolicy.FallbackReason.empty())
                 ImGui::TextColored(warnColor, "Fallback: %s", m_LightingPolicy.FallbackReason.c_str());
         }

@@ -1,6 +1,7 @@
 #include "CommandBucketer.h"
 #include "Renderer.h"
 #include "GraphicsCommon.h"
+#include "DeviceCaps.h"
 
 using namespace Renderer;
 
@@ -15,6 +16,7 @@ namespace DrawCommandManager
     ByteAddressBuffer m_MeshletBatchGPU;
     ByteAddressBuffer m_CandidateMeshletGPU;
     StructuredBuffer m_VisibleMeshletBufferGPU;
+    ByteAddressBuffer m_VisibleMeshletRasterMetaGPU;
     StructuredBuffer m_IndirectDispatchMeshGPU;
 } // namespace DrawCommandManager
 
@@ -76,6 +78,18 @@ void  DrawCommandManager::FinalizeIndirectCommands()
 	Renderer::SetBindlessResourceDescriptor(SRV_VISIBLE_MESHLET_BUFFER, m_VisibleMeshletBufferGPU.GetSRV());
 	Renderer::SetBindlessResourceDescriptor(UAV_VISIBLE_MESHLET_BUFFER, m_VisibleMeshletBufferGPU.GetUAV());
 
+	const auto& caps = Graphics::GetDeviceCaps();
+	const uint32_t metaCap = (!caps.MeshShaderSupported)
+		? ((caps.IsUMA || caps.Tier == Graphics::FeatureTier::Compatibility) ? (1024u * 1024u) : MAX_VISIBLE_MESHLETS)
+		: 1u;
+	m_VisibleMeshletRasterMetaGPU.Create(
+		L"Visible Meshlet Raster Meta Buffer",
+		metaCap,
+		32u,
+		nullptr);
+	Renderer::SetBindlessResourceDescriptor(SRV_VISIBLE_MESHLET_RASTER_META_BUFFER, m_VisibleMeshletRasterMetaGPU.GetSRV());
+	Renderer::SetBindlessResourceDescriptor(UAV_VISIBLE_MESHLET_RASTER_META_BUFFER, m_VisibleMeshletRasterMetaGPU.GetUAV());
+
 	m_IndirectDispatchMeshGPU.Create(
 		L"Indirect Dispatch Mesh Buffer",
 		1,
@@ -101,6 +115,7 @@ void DrawCommandManager::Cleanup()
 	m_IndirectDispatchMeshGPU.Destroy();
 	m_CandidateMeshletGPU.Destroy();
 	m_VisibleMeshletBufferGPU.Destroy();
+	m_VisibleMeshletRasterMetaGPU.Destroy();
 }
 
 GpuBuffer& DrawCommandManager::GetPotentialDrawItemsGPU()
@@ -122,6 +137,10 @@ ByteAddressBuffer& DrawCommandManager::GetTaskQueueGPU()
 StructuredBuffer& DrawCommandManager::GetVisibleMeshletBufferGPU()
 {
     return m_VisibleMeshletBufferGPU;
+}
+ByteAddressBuffer& DrawCommandManager::GetVisibleMeshletRasterMetaGPU()
+{
+    return m_VisibleMeshletRasterMetaGPU;
 }
 StructuredBuffer& DrawCommandManager::GetIndirectDispatchMeshGPU()
 {

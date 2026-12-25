@@ -18,13 +18,27 @@
 #include "glTFLoader.h"
 #include <cstdint>
 
+enum InstanceFlags : uint32_t
+{
+    kInstanceFlagNone              = 0u,
+    kInstanceFlagHlodProxy         = 1u << 0u,
+    kInstanceFlagStatic            = 1u << 1u,
+    kInstanceFlagDynamicActor      = 1u << 2u,
+    kInstanceFlagCastDynamicShadow = 1u << 3u,
+};
+
 struct InstanceConstants
 {
     float BBoxMin[3];
     float BBoxMax[3];
     uint32_t MeshBufferIdx;
     uint32_t JointBufferIdx;
+    float MaxDrawDistance;
+    uint32_t HlodClusterId;
+    uint32_t InstanceFlags;
+    uint32_t StreamTier;
 };
+static_assert(sizeof(InstanceConstants) == 48, "InstanceConstants must match InstanceConstant in CommonResources.slang");
 
 // Per-instance
 struct MeshConstants

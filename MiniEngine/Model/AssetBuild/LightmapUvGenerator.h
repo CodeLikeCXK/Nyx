@@ -98,7 +98,8 @@ public:
         const std::vector<float>& nodeWorldAreas,
         uint32_t atlasRes,
         uint32_t gutterPx,
-        std::vector<VlmInstanceTransform>& outTransforms);
+        std::vector<VlmInstanceTransform>& outTransforms,
+        float minAreaSqMeters = 0.0f);
     void PackMortonAlignedCharts(
         std::vector<LightmapChart>& charts,
         uint32_t atlasSize,

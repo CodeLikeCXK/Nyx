@@ -22,6 +22,8 @@
 #include "TextureConvert.h"
 #include "LightmapUvGenerator.h"
 #include "MeshConvert.h"
+#include "StaticMeshBatcher.h"
+#include "HlodBuilder.h"
 #include "TextureManager.h"
 #include "GraphicsCommon.h"
 #include "Utility.h"
@@ -84,14 +86,6 @@ struct MeshBuildResult
 	// Logical build results not yet serialized to disk, using local zero-based indices
 	std::vector<MeshletBuildProducts> logicProducts;
 	std::wstring tempFilePath;
-};
-
-// Collected requests
-struct MeshInstanceRequest
-{
-	const cgltf_mesh* mesh;
-	uint32_t nodeIndex;
-	Matrix4 worldXform;
 };
 
 // Geometry cache: avoid parsing/building the same glTF mesh repeatedly
@@ -295,7 +289,8 @@ static bool ParallelCompileMeshes(
 	const glTF::GltfAsset& asset,
 	const std::vector<MeshInstanceRequest>& requests,
 	uint16_t defaultMaterialIdx,
-	GlobalStreamingContext& streamCtx
+	GlobalStreamingContext& streamCtx,
+	float preSimplifyRatio = 1.0f
 )
 {
 	const cgltf_data* data = asset.m_Data;
@@ -553,6 +548,18 @@ static bool ParallelCompileMeshes(
 				for (uint32_t p = 0; p < primitives.size(); ++p)
 				{
 					OptimizeMesh(primitives[p], data, srcMesh->primitives[p], identityXform, defaultMaterialIdx);
+					if (preSimplifyRatio < 0.99f &&
+						(primitives[p].psoFlags & (PSOFlags::kHasSkin | PSOFlags::kAlphaBlend)) == 0u &&
+						primitives[p].VB && primitives[p].IB)
+					{
+						PreSimplifyPrimitive(
+							*primitives[p].VB,
+							*primitives[p].IB,
+							primitives[p].primCount,
+							primitives[p].vertexStride,
+							preSimplifyRatio,
+							0.01f);
+					}
 					sphereAccum = sphereAccum.Union(primitives[p].m_BoundsOS);
 					bboxAccum.AddBoundingBox(primitives[p].m_BBoxOS);
 				}
@@ -1314,6 +1321,12 @@ bool Renderer::ExtractGltfTextures(ModelData& model, const glTF::GltfAsset& asse
 
 bool Renderer::BuildModel(ModelData& model, const glTF::GltfAsset& asset, GlobalStreamingContext& streamCtx, int sceneIdx)
 {
+	ToasterCookOptions defaultOpts;
+	return BuildModel(model, asset, streamCtx, defaultOpts, sceneIdx);
+}
+
+bool Renderer::BuildModel(ModelData& model, const glTF::GltfAsset& asset, GlobalStreamingContext& streamCtx, const ToasterCookOptions& cookOpts, int sceneIdx)
+{
 	cgltf_data* data = asset.m_Data;
     if (!data)
         return false;
@@ -1347,6 +1360,31 @@ bool Renderer::BuildModel(ModelData& model, const glTF::GltfAsset& asset, Global
     if (!BuildSkins(model, asset, nodeMap))
         return false;
 
+	// Track dynamic nodes (skins & animation channels) so static batching and HLOD never touch them.
+	std::unordered_set<uint32_t> dynamicNodeIndices;
+	for (size_t i = 0; i < data->nodes_count; ++i)
+	{
+		if (data->nodes[i].skin != nullptr)
+		{
+			auto it = nodeMap.find(&data->nodes[i]);
+			if (it != nodeMap.end())
+				dynamicNodeIndices.insert(it->second);
+		}
+	}
+	for (size_t i = 0; i < data->animations_count; ++i)
+	{
+		const cgltf_animation& anim = data->animations[i];
+		for (size_t j = 0; j < anim.channels_count; ++j)
+		{
+			if (anim.channels[j].target_node)
+			{
+				auto it = nodeMap.find(anim.channels[j].target_node);
+				if (it != nodeMap.end())
+					dynamicNodeIndices.insert(it->second);
+			}
+		}
+	}
+
 	uint16_t defaultMaterialIdx = 0;
 	bool hasPrimitiveWithoutMaterial = false;
 	for (const auto& req : meshRequests)
@@ -1376,21 +1414,45 @@ bool Renderer::BuildModel(ModelData& model, const glTF::GltfAsset& asset, Global
 		model.m_MaterialConstants.push_back(MakeDefaultGltfMaterialConstants());
 	}
 
-	// Compile geometry in parallel (heavy lifting)
-	if (!meshRequests.empty())
+	if (streamCtx.TempDirectory.empty() && (!meshRequests.empty()))
 	{
-		if (!ParallelCompileMeshes(model, meshCache, asset, meshRequests, defaultMaterialIdx, streamCtx))
+		streamCtx.TempDirectory = CreateBuildTempDirectory();
+		if (streamCtx.TempDirectory.empty())
+			return false;
+	}
+
+	// Optional P2.5 offline static spatial batching (streams cell-by-cell directly to temp blobs).
+	std::vector<MeshInstanceRequest> standaloneRequests;
+	if (cookOpts.BatchCellSizeMeters > 0.0f && !meshRequests.empty())
+	{
+		StaticBatchStats batchStats;
+		if (!RunStaticSpatialBatching(
+				model, asset, meshRequests, dynamicNodeIndices, defaultMaterialIdx,
+				streamCtx, cookOpts, standaloneRequests, batchStats))
+		{
+			return false;
+		}
+	}
+	else
+	{
+		standaloneRequests = std::move(meshRequests);
+	}
+
+	// Compile remaining standalone geometry in parallel (heavy lifting)
+	if (!standaloneRequests.empty())
+	{
+		if (!ParallelCompileMeshes(model, meshCache, asset, standaloneRequests, defaultMaterialIdx, streamCtx, cookOpts.PreSimplifyRatio))
 			return false;
 	}
 	Utility::Printf("Total triangles built: %llu\n", model.m_TriangleCount);
 
 	// Instantiate and compute bounds
-	if (!meshRequests.empty())
+	if (!standaloneRequests.empty())
 	{
-		BoundingSphere modelBSphere(kZero);
-		AxisAlignedBox modelBBox(kZero);
+		BoundingSphere modelBSphere = model.m_BoundingSphere;
+		AxisAlignedBox modelBBox = model.m_BoundingBox;
 
-		for (const auto& req : meshRequests)
+		for (const auto& req : standaloneRequests)
 		{
 			auto it = meshCache.find(req.mesh);
 			if (it == meshCache.end()) continue; // Should not happen
@@ -1425,6 +1487,15 @@ bool Renderer::BuildModel(ModelData& model, const glTF::GltfAsset& asset, Global
 		model.m_BoundingSphere = modelBSphere;
 		model.m_BoundingBox = modelBBox;
 	}
+
+	// Optional P2.5 lightweight spatial HLOD proxy generation (appended before FinalizeGeometryPacking so proxies pin in RootPages).
+	if (cookOpts.BuildHlod)
+	{
+		HlodBuildStats hlodStats;
+		if (!BuildAndAppendSpatialHlod(model, dynamicNodeIndices, streamCtx, cookOpts, hlodStats))
+			return false;
+	}
+
     BuildAnimations(model, asset, nodeMap);
 
     return true;

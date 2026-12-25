@@ -385,7 +385,8 @@ namespace Renderer
         ProxySceneGeometry& outScene,
         uint32_t maxProxyTriangles,
         uint32_t lmAtlasResolution,
-        bool buildRasterTriangles) const
+        bool buildRasterTriangles,
+        float vlmMinAreaSqMeters) const
     {
         outScene = {};
         if (!asset.IsValid() || asset.m_Data == nullptr)
@@ -626,11 +627,15 @@ namespace Renderer
         outScene.LmAtlasResolution = std::max(64u, lmAtlasResolution);
         outScene.LmChartCount = totalCharts;
 
+        const float resolvedMinAreaGltf = (vlmMinAreaSqMeters < 0.0f)
+            ? ((nodeWorldAreas.size() > 2000u) ? 0.35f : 0.0f)
+            : vlmMinAreaSqMeters;
         if (!LightmapUvGenerator::PackInstanceRectsToAtlas(
                 nodeWorldAreas,
                 outScene.LmAtlasResolution,
                 4u,
-                outScene.NodeLmTransforms))
+                outScene.NodeLmTransforms,
+                resolvedMinAreaGltf))
         {
             return false;
         }
@@ -751,7 +756,8 @@ namespace Renderer
         ProxySceneGeometry& outScene,
         uint32_t maxProxyTriangles,
         uint32_t lmAtlasResolution,
-        bool buildRasterTriangles) const
+        bool buildRasterTriangles,
+        float vlmMinAreaSqMeters) const
     {
         outScene = {};
         std::ifstream ifs(std::filesystem::path(miniPath), std::ios::binary);
@@ -1184,11 +1190,15 @@ namespace Renderer
         outScene.LmAtlasResolution = std::max(64u, lmAtlasResolution);
         outScene.LmChartCount = totalMeshletsDecoded;
 
+        const float resolvedMinAreaMini = (vlmMinAreaSqMeters < 0.0f)
+            ? ((hdr.numNodes > 2000u) ? 0.35f : 0.0f)
+            : vlmMinAreaSqMeters;
         if (!LightmapUvGenerator::PackInstanceRectsToAtlas(
                 nodeWorldAreas,
                 outScene.LmAtlasResolution,
                 4u,
-                outScene.NodeLmTransforms))
+                outScene.NodeLmTransforms,
+                resolvedMinAreaMini))
         {
             std::fwprintf(stderr, L"[ProxyBvhBuilder] PackInstanceRectsToAtlas failed (atlasRes=%u, nodes=%u)\n",
                 outScene.LmAtlasResolution, hdr.numNodes);

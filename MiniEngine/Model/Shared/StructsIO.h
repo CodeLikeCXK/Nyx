@@ -25,6 +25,49 @@ static_assert(MAX_NODES % MAX_BVH_NODES_PER_GROUP == 0, "MAX_NODES must be align
 
 #define MAX_VISIBLE_MESHLETS 4 * 1024 * 1024
 
+#define VIS_TRI_BUCKETS_PER_QUEUE 3u
+#define VIS_TOTAL_BUCKETS 6u
+
+#ifdef __cplusplus
+inline uint32_t GetVisBucketOffset(uint32_t bucket, uint32_t maxVisibleMeshlets)
+{
+	const uint32_t q = maxVisibleMeshlets >> 3u;
+	static constexpr uint32_t kOffsets[VIS_TOTAL_BUCKETS] = { 0u, 1u, 3u, 4u, 5u, 7u };
+	return (bucket < VIS_TOTAL_BUCKETS) ? (kOffsets[bucket] * q) : 0u;
+}
+inline uint32_t GetVisBucketCap(uint32_t bucket, uint32_t maxVisibleMeshlets)
+{
+	const uint32_t q = maxVisibleMeshlets >> 3u;
+	return (bucket == 1u || bucket == 4u) ? (2u * q) : q;
+}
+inline uint32_t GetVisBucketMaxVerts(uint32_t bucket)
+{
+	const uint32_t triBin = bucket % VIS_TRI_BUCKETS_PER_QUEUE;
+	return (triBin == 0u) ? 96u : ((triBin == 1u) ? 192u : 252u);
+}
+#else
+uint GetVisBucketOffset(uint bucket, uint maxVisibleMeshlets)
+{
+	const uint q = maxVisibleMeshlets >> 3u;
+	if (bucket == 0u) return 0u;
+	if (bucket == 1u) return q;
+	if (bucket == 2u) return 3u * q;
+	if (bucket == 3u) return 4u * q;
+	if (bucket == 4u) return 5u * q;
+	return 7u * q;
+}
+uint GetVisBucketCap(uint bucket, uint maxVisibleMeshlets)
+{
+	const uint q = maxVisibleMeshlets >> 3u;
+	return (bucket == 1u || bucket == 4u) ? (2u * q) : q;
+}
+uint GetVisBucketMaxVerts(uint bucket)
+{
+	const uint triBin = bucket % VIS_TRI_BUCKETS_PER_QUEUE;
+	return (triBin == 0u) ? 96u : ((triBin == 1u) ? 192u : 252u);
+}
+#endif
+
 struct DrawItem
 {
 #ifdef __cplusplus
@@ -88,6 +131,17 @@ struct QueuePassState
 struct QueueState
 {
 	QueuePassState PassState[2];
+#ifdef __cplusplus
+	uint32_t DebugCategoryCounts[4]; // 0=OpaqueSingleSided, 1=AlphaTest, 2=OpaqueTwoSided, 3=Mirrored
+	uint32_t DebugTriHistogram[4];   // 0=[1..16], 1=[17..32], 2=[33..64], 3=[65..84]
+	uint32_t OverflowCounts[4];      // 0=OpaqueVis, 1=SpecialVis, 2=CandidateGroups, 3=Nodes
+	uint32_t BucketCounts[12];       // [passIdx * 6 + bucket], 0..2=Opq(<=32,<=64,<=84), 3..5=Spec
+#else
+	uint DebugCategoryCounts[4];
+	uint DebugTriHistogram[4];
+	uint OverflowCounts[4];
+	uint BucketCounts[12];
+#endif
 };
 
 struct GeometryStreamingRequest

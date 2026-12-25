@@ -2,6 +2,7 @@
 #define MESHLET_STRUCTS_H
 
 #ifdef __cplusplus
+#include <cstddef>
 #include <cstdint>
 #endif
 
@@ -142,6 +143,7 @@ namespace Renderer
 	};
 
 	static_assert(sizeof(MeshletHeader) == 52, "MeshletHeader size mismatch");
+	static_assert(offsetof(MeshletHeader, AttributeOffset) == 44, "MeshletHeader::AttributeOffset offset mismatch");
 	static_assert(alignof(MeshletHeader) == 4, "MeshletHeader should be 4-byte aligned");
 #else
 	struct MeshletHeader

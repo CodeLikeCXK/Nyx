@@ -16,7 +16,7 @@ namespace Renderer
     class ComputeBvhRayTracer final : public IGpuRayTracer
     {
     public:
-        static constexpr uint32_t kMaxGpuChunkRays = 65536u;
+        static constexpr uint32_t kMaxGpuChunkRays = 32768u;
 
         ComputeBvhRayTracer() = default;
         ~ComputeBvhRayTracer() override { ReleaseAccelStructure(); }
@@ -62,9 +62,9 @@ namespace Renderer
         ReadbackBuffer m_HitReadbackGpu;
         std::shared_ptr<Program> m_TraceProgram;
         ComputePSO m_Trace4WideBvhPSO{ L"ComputeBvhRayTracer: Trace4WideBvh" };
-        uint32_t m_MaxMicroBatchMs = 150u;
+        uint32_t m_MaxMicroBatchMs = 80u;
         uint32_t m_MaxRayCapacity = 0u;
-        uint32_t m_CurrentChunkRays = 32768u;
+        uint32_t m_CurrentChunkRays = 16384u;
         double m_LastChunkMs = 0.0;
         bool m_GpuReady = false;
         bool m_GpuCircuitBroken = false;

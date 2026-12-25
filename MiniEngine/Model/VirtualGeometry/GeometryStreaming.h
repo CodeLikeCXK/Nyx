@@ -16,6 +16,8 @@ namespace GeometryStreaming
 		uint32_t ChunkSizeBytes = 32u * 1024u * 1024u;
 		uint32_t MaxUploadPagesPerFrame = 64u;
 		uint32_t MaxPendingPages = 128u;
+		uint64_t SoftBudgetBytes = 0;
+		uint64_t HardBudgetBytes = 0;
 	};
 
 	void ConfigureChunkBudget(const Graphics::DeviceCaps& caps);
@@ -33,7 +35,8 @@ namespace GeometryStreaming
 	bool PinRootPages(Model* model);
 	void Shutdown();
 
-	void Update(uint32_t frameIndex); 
+	void Update(uint32_t frameIndex);
+	void SetCameraPosition(const Math::Vector3& cameraPos);
 	// Called when the main view records a fresh visibility cull.
 	void NotifyCullFrame();
 	struct StreamingStats
@@ -44,6 +47,15 @@ namespace GeometryStreaming
 		uint64_t AllocatedBytes = 0;
 		uint32_t FreeingChunks = 0;
 		uint32_t PendingIoPages = 0;
+		uint32_t SoftBudgetSlots = 0;
+		uint32_t HardBudgetSlots = 0;
+		uint32_t QueuedPages = 0;
+		uint32_t EvictablePages = 0;
+		uint32_t EvictedLastFrame = 0;
+		uint32_t EvictedTotal = 0;
+		float TargetSoftLodScale = 1.0f;
+		float ActualSoftLodScale = 1.0f;
+		float PressureBiasScale = 1.0f;
 		float AdaptiveLodScale = 1.0f;
 	};
 

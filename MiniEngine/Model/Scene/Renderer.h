@@ -402,6 +402,7 @@ namespace Renderer
 
     uint32_t GetDAGCullGroupCount();
     float GetPixelErrorThreshold();
+    float GetDistanceCullScale();
 
     uint32_t GetBindlessResourcesBaseOffset();
     uint32_t AllocateGeometryDescriptor();
@@ -417,10 +418,41 @@ namespace Renderer
         const RenderView& view,
         const FrameConstants& frame);
 
+    struct VisCullStats
+    {
+        uint32_t Pass0OpaqueMeshlets = 0u;
+        uint32_t Pass0AlphaMeshlets = 0u;
+        uint32_t Pass1OpaqueMeshlets = 0u;
+        uint32_t Pass1AlphaMeshlets = 0u;
+        uint32_t Pass0CandidateGroups = 0u;
+        uint32_t Pass1CandidateGroups = 0u;
+        uint32_t Pass0NodesWritten = 0u;
+        uint32_t Pass1NodesWritten = 0u;
+        uint32_t OpaqueSingleSided = 0u;
+        uint32_t AlphaTestMeshlets = 0u;
+        uint32_t OpaqueTwoSided = 0u;
+        uint32_t MirroredMeshlets = 0u;
+        uint32_t TriHist[4] = {};        // 0=[1..16], 1=[17..32], 2=[33..64], 3=[65..84]
+        uint32_t OverflowOpaque = 0u;
+        uint32_t OverflowSpecial = 0u;
+        uint32_t OverflowCandidates = 0u;
+        uint32_t OverflowNodes = 0u;
+        bool DebugStatsEnabled = false;
+        bool Valid = false;
+    };
+
+    VisCullStats GetLastVisCullStats();
+
     void RenderVisibility(
         GraphicsContext& gfxContext,
         const RenderView& view,
-        const FrameConstants& frame);
+        const FrameConstants& frame,
+        bool deferFinalHzb = false);
+
+    void FinalizeSceneHZB(
+        GraphicsContext& gfxContext,
+        const RenderView& view,
+        bool forceGenerate = false);
 
     // Called after full-screen camera velocity; overwrites only moving rigid surfaces.
     void GenerateObjectVelocity(GraphicsContext& context, const RenderView& view, float farClip);

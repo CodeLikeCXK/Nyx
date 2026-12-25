@@ -55,7 +55,7 @@ ProbeSphereVsOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV
     else if (corner == 5u) { sOff = 0u; tOff = 1u; }
 
     const float3 sphereN = ComputeSpherePoint(slice + sOff, stack + tOff);
-    const uint base = instanceId * 31u;
+    const uint base = instanceId * 32u;
     const float validity = g_Sh9ProbeGrid[base + 3u];
     if (validity <= 0.01f)
     {
@@ -77,7 +77,7 @@ ProbeSphereVsOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV
 
 float3 EvaluateSh9IrradianceOverPi(uint probeIdx, float3 n)
 {
-    const uint base = probeIdx * 31u;
+    const uint base = probeIdx * 32u;
     const float x = n.x;
     const float y = n.y;
     const float z = n.z;
@@ -108,7 +108,7 @@ float3 EvaluateSh9IrradianceOverPi(uint probeIdx, float3 n)
 [shader("pixel")]
 float4 pixelMain(ProbeSphereVsOutput input) : SV_TARGET0
 {
-    const uint base = input.ProbeIndex * 31u;
+    const uint base = input.ProbeIndex * 32u;
     const float validity = g_Sh9ProbeGrid[base + 3u];
     if (validity <= 0.01f)
         return float4(1.0f, 0.0f, 1.0f, 1.0f);

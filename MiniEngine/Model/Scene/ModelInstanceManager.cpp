@@ -7,6 +7,7 @@
 #include "CommandBucketer.h"
 #include "GeometryStreaming.h"
 #include "TextureStreaming.h"
+#include "HlodRuntimeManager.h"
 #include "ObjectMotion.h"
 #include "Math/Random.h"
 
@@ -128,6 +129,43 @@ namespace ModelInstanceManager
 		Math::RandomNumberGenerator rng;
 
 		const uint32_t numModelDraws = sourceModel->GetNumTotalDraws();
+        HlodRuntimeManager::LoadForModel(*sourceModel, instanceCount);
+
+        // Precompute DFS world matrices once to classify StreamTier / MaxDrawDistance per draw.
+        std::vector<Math::Matrix4> localWorldMats(sourceModel->m_NumNodes, Math::Matrix4(Math::kIdentity));
+        if (sourceModel->m_SceneGraph && sourceModel->m_NumNodes > 0u)
+        {
+            std::vector<Math::Matrix4> stack;
+            Math::Matrix4 parent(Math::kIdentity);
+            for (uint32_t ni = 0u; ni < sourceModel->m_NumNodes; ++ni)
+            {
+                const GraphNode& gn = sourceModel->m_SceneGraph[ni];
+                const Math::Matrix4 xform = gn.skeletonRoot ? gn.xform : (parent * gn.xform);
+                if (gn.matrixIdx < localWorldMats.size())
+                    localWorldMats[gn.matrixIdx] = xform;
+                if (gn.hasChildren)
+                {
+                    if (gn.hasSibling)
+                        stack.push_back(parent);
+                    parent = xform;
+                }
+                else if (!gn.hasSibling)
+                {
+                    if (!stack.empty())
+                    {
+                        parent = stack.back();
+                        stack.pop_back();
+                    }
+                    else
+                    {
+                        parent = Math::Matrix4(Math::kIdentity);
+                    }
+                }
+            }
+        }
+        const bool hasHlod = (HlodRuntimeManager::GetClusterCount() > 0u);
+        const bool enableAutoDistTier = (instanceCount == 1u && modelRadius > 25.0f);
+
 		s_InstanceConstantsCPU.Create(L"Model Instance Constants CPU", instanceCount * numModelDraws * sizeof(InstanceConstants));
 		InstanceConstants* instanceConstantsCPU = (InstanceConstants*)s_InstanceConstantsCPU.Map();
 		for (uint32_t i = 0; i < instanceCount; ++i)
@@ -137,7 +175,63 @@ namespace ModelInstanceManager
 			instance.LoopAllAnimations();
             instance.SetRotation(Math::Quaternion(Math::Vector3(Math::kYUnitVector), Math::Scalar((i > 0) * rng.NextFloat(0.0f, XM_2PI))));
 			instance.SetPosition(instancePositions[i]);
-			instance.SetupInstanceData(instanceConstantsCPU + i * numModelDraws);
+            InstanceConstants* dstInst = instanceConstantsCPU + i * numModelDraws;
+			instance.SetupInstanceData(dstInst);
+
+            uint32_t flatDrawIdx = 0u;
+            for (const Mesh* meshPtr : sourceModel->m_Meshes)
+            {
+                const Math::Matrix4 wm = (meshPtr->matrixIdx < localWorldMats.size())
+                    ? localWorldMats[meshPtr->matrixIdx]
+                    : Math::Matrix4(Math::kIdentity);
+                for (uint32_t d = 0u; d < meshPtr->numDraws; ++d, ++flatDrawIdx)
+                {
+                    InstanceConstants& ic = dstInst[flatDrawIdx];
+                    uint32_t clusterId = 0xFFFFFFFFu;
+                    bool isProxy = false;
+                    const bool inHlod = HlodRuntimeManager::LookupDrawMeta(flatDrawIdx, clusterId, isProxy);
+                    if (inHlod)
+                    {
+                        ic.HlodClusterId = clusterId;
+                        ic.InstanceFlags = kInstanceFlagStatic | (isProxy ? kInstanceFlagHlodProxy : 0u);
+                        ic.MaxDrawDistance = 0.0f;
+                        ic.StreamTier = 0u;
+                    }
+                    if (!isProxy && enableAutoDistTier)
+                    {
+                        const Mesh::Draw& dr = meshPtr->draw[d];
+                        const Math::Vector3 dim(
+                            dr.boundingBoxMax[0] - dr.boundingBoxMin[0],
+                            dr.boundingBoxMax[1] - dr.boundingBoxMin[1],
+                            dr.boundingBoxMax[2] - dr.boundingBoxMin[2]);
+                        const float sX = static_cast<float>(Math::Length(Math::Vector3(wm.GetX())));
+                        const float sY = static_cast<float>(Math::Length(Math::Vector3(wm.GetY())));
+                        const float sZ = static_cast<float>(Math::Length(Math::Vector3(wm.GetZ())));
+                        const float maxScale = std::max({ sX, sY, sZ, 1e-4f });
+                        const float diag = static_cast<float>(Math::Length(dim)) * maxScale;
+                        if (diag < 0.50f)
+                        {
+                            ic.StreamTier = 3u;
+                            ic.MaxDrawDistance = hasHlod ? 40.0f : 65.0f;
+                        }
+                        else if (diag < 1.80f)
+                        {
+                            ic.StreamTier = 2u;
+                            ic.MaxDrawDistance = hasHlod ? 85.0f : 115.0f;
+                        }
+                        else if (diag < 8.00f)
+                        {
+                            ic.StreamTier = 1u;
+                            ic.MaxDrawDistance = 0.0f;
+                        }
+                        else
+                        {
+                            ic.StreamTier = 0u;
+                            ic.MaxDrawDistance = 0.0f;
+                        }
+                    }
+                }
+            }
 		}
 		s_InstanceConstantsCPU.Unmap();
 
@@ -269,6 +363,7 @@ namespace ModelInstanceManager
         s_HasPublishedMeshTransforms = false;
 		GeometryStreaming::Shutdown();
         TextureStreaming::EndSceneStreaming();
+        HlodRuntimeManager::UnloadModel();
 		s_ModelInstances.clear();
 		s_SourceModel.reset();
 		InstanceResourceManager::Cleanup();

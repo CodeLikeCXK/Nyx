@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright (c) Microsoft. All rights reserved.
 // This code is licensed under the MIT License (MIT).
 // THIS CODE IS PROVIDED *AS IS* WITHOUT WARRANTY OF
@@ -64,7 +64,10 @@ namespace
 
     DIMOUSESTATE2 s_MouseState;
     unsigned char s_Keybuffer[256];
-    unsigned char s_DXKeyMapping[GameInput::kNumKeys]; // map DigitalInput enum to DX key codes 
+    unsigned char s_DXKeyMapping[GameInput::kNumKeys]; // map DigitalInput enum to DX key codes
+    GameInput::InputMode s_InputMode = GameInput::InputMode::Game;
+    bool s_MouseAcquired = false;
+    bool s_SkipNextMouseDelta = false;
 
 #endif
 
@@ -376,6 +379,8 @@ namespace
             s_DI->Release();
             s_DI = nullptr;
         }
+        s_MouseAcquired = false;
+        s_SkipNextMouseDelta = false;
 #endif
     }
 
@@ -384,27 +389,59 @@ namespace
 #if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
         HWND foreground = GetForegroundWindow();
         bool visible = IsWindowVisible(foreground) != 0;
-        bool altHeld = (::GetKeyState(VK_MENU) & 0x8000) != 0;
 
         if (foreground != GameCore::g_hWnd // wouldn't be able to acquire
             || !visible)
         {
-            KbmZeroInputs();
-        }
-        else if (altHeld)
-        {
-            if (s_Mouse)
+            if (s_MouseAcquired && s_Mouse)
+            {
                 s_Mouse->Unacquire();
-            if (s_Keyboard)
-                s_Keyboard->Unacquire();
+                s_MouseAcquired = false;
+            }
             KbmZeroInputs();
+            return;
         }
-        else
+
+        if (s_Keyboard)
         {
-            s_Mouse->Acquire();
-            s_Mouse->GetDeviceState(sizeof(DIMOUSESTATE2), &s_MouseState);
             s_Keyboard->Acquire();
             s_Keyboard->GetDeviceState(sizeof(s_Keybuffer), s_Keybuffer);
+        }
+
+        if (s_InputMode == GameInput::InputMode::UI)
+        {
+            if (s_MouseAcquired && s_Mouse)
+            {
+                s_Mouse->Unacquire();
+                s_MouseAcquired = false;
+            }
+            memset(&s_MouseState, 0, sizeof(DIMOUSESTATE2));
+        }
+        else if (s_Mouse)
+        {
+            if (!s_MouseAcquired)
+                s_MouseAcquired = SUCCEEDED(s_Mouse->Acquire());
+
+            if (s_MouseAcquired)
+            {
+                HRESULT hr = s_Mouse->GetDeviceState(sizeof(DIMOUSESTATE2), &s_MouseState);
+                if (FAILED(hr))
+                {
+                    s_MouseAcquired = SUCCEEDED(s_Mouse->Acquire());
+                    memset(&s_MouseState, 0, sizeof(DIMOUSESTATE2));
+                }
+                else if (s_SkipNextMouseDelta)
+                {
+                    s_MouseState.lX = 0;
+                    s_MouseState.lY = 0;
+                    s_MouseState.lZ = 0;
+                    s_SkipNextMouseDelta = false;
+                }
+            }
+            else
+            {
+                memset(&s_MouseState, 0, sizeof(DIMOUSESTATE2));
+            }
         }
 #endif
     }
@@ -439,6 +476,36 @@ void GameInput::Shutdown()
 #ifdef USE_KEYBOARD_MOUSE
     KbmShutdown();
 #endif
+}
+
+void GameInput::SetInputMode( InputMode mode )
+{
+    if (mode == s_InputMode)
+        return;
+
+    s_InputMode = mode;
+#if defined(USE_KEYBOARD_MOUSE) && WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+    if (mode == InputMode::UI)
+    {
+        if (s_Mouse)
+            s_Mouse->Unacquire();
+        s_MouseAcquired = false;
+        memset(&s_MouseState, 0, sizeof(DIMOUSESTATE2));
+        s_SkipNextMouseDelta = false;
+    }
+    else
+    {
+        if (::GetCapture() == GameCore::g_hWnd)
+            ::ReleaseCapture();
+        memset(&s_MouseState, 0, sizeof(DIMOUSESTATE2));
+        s_SkipNextMouseDelta = true;
+    }
+#endif
+}
+
+GameInput::InputMode GameInput::GetInputMode()
+{
+    return s_InputMode;
 }
 
 void GameInput::Update( float frameDelta )

@@ -137,6 +137,7 @@ namespace Renderer
         ctx.TransitionResource(m_CascadeAtlas1024, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         ctx.TransitionResource(bfsCuller->GetDrawInstancedArgsBuffer(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         ctx.TransitionResource(DrawCommandManager::GetVisibleMeshletBufferGPU(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.TransitionResource(DrawCommandManager::GetVisibleMeshletRasterMetaGPU(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         ctx.FlushResourceBarriers();
 
         ctx.ClearDepth(m_CascadeAtlas1024);
@@ -162,7 +163,7 @@ namespace Renderer
             scissor.bottom = static_cast<LONG>(kCascadeSize - 1u);
             ctx.SetViewportAndScissor(vp, scissor);
 
-            for (uint32_t part = 0u; part < 2u; ++part)
+            for (uint32_t part = 0u; part < VIS_TOTAL_BUCKETS; ++part)
             {
                 ProgramBinder binder(*m_ShadowDepthProgram, ctx);
                 binder.SetRootSignature();
@@ -170,7 +171,7 @@ namespace Renderer
 
                 ProgramVar cb = binder["g_VBufferVS"];
                 cb["ViewProjMatrix"].Set(m_CascadeMatrices[c]);
-                cb["CommandStartOffset"].Set(part * 2u);
+                cb["CommandStartOffset"].Set(part);
                 cb["MaxVisibleMeshlets"].Set(m_MaxVisibleMeshlets);
 
                 ProgramVar commonCb = binder["g_CommonResources"];

@@ -1600,62 +1600,464 @@
         "+compare_images(image_a_path, image_b_path, mode)"
       ],
       "notes": "Existing HDR MAE/PSNR/SSIM comparison harness used for P2 ground-truth lighting regression."
+    },
+    {
+      "id": "DualCurveLodConfig",
+      "name": "DualCurveLodConfig",
+      "layer": "Model_Rendering_SM62",
+      "kind": "struct",
+      "status": "new",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/VirtualGeometry/BfsIndirectDagCuller.h"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "LodErrorNear",
+        "LodErrorFar",
+        "LodDistNear",
+        "LodDistFar",
+        "NearAdaptiveWeight"
+      ],
+      "inherits": [],
+      "fields": [
+        "+float LodErrorNear",
+        "+float LodErrorFar",
+        "+float LodDistNear",
+        "+float LodDistFar",
+        "+float NearAdaptiveWeight"
+      ],
+      "methods": [],
+      "notes": "P2.5 near/far dual-curve LOD error profile keeping near combat zone sharp under VG pressure."
+    },
+    {
+      "id": "StaticMeshBatcher",
+      "name": "StaticMeshBatcher",
+      "layer": "Model_OfflineBaker",
+      "kind": "module",
+      "status": "new",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/AssetBuild/StaticMeshBatcher.h",
+        "MiniEngine/Model/AssetBuild/StaticMeshBatcher.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "RunStaticSpatialBatching",
+        "PreSimplifyPrimitive",
+        "AppendRootLeafGraphNode"
+      ],
+      "inherits": [],
+      "fields": [],
+      "methods": [
+        "+RunStaticSpatialBatching(modelData, asset, requests, ...)",
+        "+PreSimplifyPrimitive(vb, ib, ...)",
+        "+AppendRootLeafGraphNode(graph, translation)"
+      ],
+      "notes": "P2.5 streaming 16m XZ spatial-cell static mesh batcher with optional meshopt pre-simplification."
+    },
+    {
+      "id": "HlodBuilder",
+      "name": "HlodBuilder",
+      "layer": "Model_OfflineBaker",
+      "kind": "module",
+      "status": "new",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/AssetBuild/HlodBuilder.h",
+        "MiniEngine/Model/AssetBuild/HlodBuilder.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "BuildAndAppendSpatialHlod",
+        "HlodClusterRecord",
+        "HlodBuildStats"
+      ],
+      "inherits": [],
+      "fields": [],
+      "methods": [
+        "+BuildAndAppendSpatialHlod(modelData, dynamicNodes, streamCtx, cookOpts, outStats)"
+      ],
+      "notes": "P2.5 lightweight spatial HLOD builder simplifying coarse leaf groups into root-pinned proxy meshlets + .nyxhlod sidecar."
+    },
+    {
+      "id": "HlodRuntimeManager",
+      "name": "HlodRuntimeManager",
+      "layer": "Model_Streaming_VT",
+      "kind": "module",
+      "status": "new",
+      "phase": "P2",
+      "files": [
+        "MiniEngine/Model/Scene/HlodRuntimeManager.h",
+        "MiniEngine/Model/Scene/HlodRuntimeManager.cpp"
+      ],
+      "existing_anchors": [],
+      "target_symbols": [
+        "LoadForModel",
+        "Update",
+        "LookupDrawMeta",
+        "EnsureDefaultDescriptorBound"
+      ],
+      "inherits": [],
+      "fields": [],
+      "methods": [
+        "+LoadForModel(model) bool",
+        "+Update(ctx, cameraPos)",
+        "+LookupDrawMeta(flatDrawIdx, clusterId, isProxy) bool",
+        "+Shutdown()"
+      ],
+      "notes": "P2.5 hysteresis-driven HLOD state manager updating SRV_HLOD_CLUSTER_STATE_BUFFER for wave-uniform InstanceCull gating."
     }
   ],
   "edges": [
-    { "from": "SceneViewer", "to": "GraphicsCore", "type": "uses", "label": "Initialize()" },
-    { "from": "SceneViewer", "to": "LightingPolicy", "type": "composes", "label": "manages mode" },
-    { "from": "SceneViewer", "to": "SceneManifest", "type": "uses", "label": "validates bake" },
-    { "from": "SceneViewer", "to": "Renderer", "type": "uses", "label": "renders frame" },
-    { "from": "SceneViewer", "to": "VirtualLightmapSystem", "type": "uses", "label": "Baked/Hybrid VLM" },
-    { "from": "SceneViewer", "to": "ProbeVolumeSystem", "type": "uses", "label": "dynamic SH probes" },
-    { "from": "NyxBakerCLI", "to": "GraphicsCore", "type": "uses", "label": "InitializeHeadless()" },
-    { "from": "NyxBakerCLI", "to": "ModelConvert", "type": "uses", "label": "cook-mesh (CPU)" },
-    { "from": "NyxBakerCLI", "to": "VirtualLightmapBaker", "type": "uses", "label": "bake-lighting" },
-    { "from": "NyxBakerCLI", "to": "PathTracedProbeBaker", "type": "uses", "label": "bake-probes" },
-    { "from": "GraphicsCore", "to": "DeviceCaps", "type": "composes", "label": "probes GPU tier" },
-    { "from": "GraphicsCore", "to": "GpuMemory", "type": "composes", "label": "D3D12MA pools" },
-    { "from": "GraphicsCore", "to": "SimdPlatform", "type": "uses", "label": "x64 / ARM64" },
-    { "from": "ProgramManager", "to": "IShaderBackend", "type": "composes", "label": "runtime / DXIL" },
-    { "from": "ProgramManager", "to": "ProgramBinder", "type": "uses", "label": "reflection/RS" },
-    { "from": "Renderer", "to": "ProgramManager", "type": "uses", "label": "SM 6.2 / 6.6" },
-    { "from": "Renderer", "to": "LightingPolicy", "type": "uses", "label": "mode branches" },
-    { "from": "Renderer", "to": "DynamicLocalLightArray", "type": "uses", "label": "Hybrid CBV lights" },
-    { "from": "Renderer", "to": "IDagCuller", "type": "composes", "label": "cull backend" },
-    { "from": "Renderer", "to": "IVisBufferRasterizer", "type": "composes", "label": "vis rasterizer" },
-    { "from": "Renderer", "to": "IShadowBackend", "type": "composes", "label": "shadow backend" },
-    { "from": "Renderer", "to": "ObjectVelocityPass", "type": "uses", "label": "resolve + velocity" },
-    { "from": "Renderer", "to": "GeometryStreaming", "type": "uses", "label": "VG chunks" },
-    { "from": "Renderer", "to": "TextureStreaming", "type": "uses", "label": "VT streaming" },
-    { "from": "Renderer", "to": "Reconstruction", "type": "uses", "label": "upscale/AA" },
-    { "from": "Reconstruction", "to": "SpatialUpscalerBackend", "type": "composes", "label": "Compatibility tier" },
-    { "from": "TextureStreaming", "to": "IVtSystem", "type": "composes", "label": "Full vs Toaster" },
-    { "from": "TextureStreaming", "to": "NyxVtContainer", "type": "uses", "label": "reads .nyxvt v2" },
-    { "from": "VirtualLightmapSystem", "to": "NyxVtContainer", "type": "uses", "label": "lockstep BC6H+BC7" },
-    { "from": "VirtualLightmapSystem", "to": "TextureStreaming", "type": "uses", "label": "registers VLM" },
-    { "from": "ProbeVolumeSystem", "to": "IrradianceProbeGrid", "type": "composes", "label": "SH9 P2" },
-    { "from": "ProbeVolumeSystem", "to": "LocalReflectionProbeArray", "type": "composes", "label": "IBL P3" },
-    { "from": "ObjectVelocityPass", "to": "VirtualLightmapSystem", "type": "uses", "label": "samples VLM" },
-    { "from": "ObjectVelocityPass", "to": "ProbeVolumeSystem", "type": "uses", "label": "samples probes" },
-    { "from": "ModelConvert", "to": "MeshletBuilder", "type": "uses", "label": "LOD + UV seams" },
-    { "from": "ModelConvert", "to": "LightmapUvGenerator", "type": "uses", "label": "dedicated LM UV" },
-    { "from": "VirtualLightmapBaker", "to": "ProxyBvhBuilder", "type": "uses", "label": "4-wide BVH" },
-    { "from": "VirtualLightmapBaker", "to": "IGpuRayTracer", "type": "uses", "label": "ray batches" },
-    { "from": "VirtualLightmapBaker", "to": "DirectXTexBcEncoder", "type": "uses", "label": "D3D11/CPU BC" },
-    { "from": "VirtualLightmapBaker", "to": "NyxVtContainer", "type": "produces", "label": "writes VLM .nyxvt" },
-    { "from": "VirtualLightmapBaker", "to": "SceneManifest", "type": "produces", "label": "writes hashes" },
-    { "from": "PathTracedProbeBaker", "to": "ProxyBvhBuilder", "type": "uses", "label": "shares BVH" },
-    { "from": "PathTracedProbeBaker", "to": "IGpuRayTracer", "type": "uses", "label": "shares tracer" },
-    { "from": "VirtualLightmapBaker", "to": "MitsubaValidator", "type": "uses", "label": "MAE/SSIM check" },
-    { "from": "DirectXTexBcEncoder", "to": "ProgressReporter", "type": "uses", "label": "cook-vt / VLM progress" },
-    { "from": "VirtualLightmapBaker", "to": "ProgressReporter", "type": "uses", "label": "Stage 2/3 progress" },
-    { "from": "PathTracedProbeBaker", "to": "ProgressReporter", "type": "uses", "label": "probe bake progress" },
-    { "from": "NyxBakerCLI", "to": "ProgressReporter", "type": "uses", "label": "CLI progress" },
-    { "from": "NyxBakerCLI", "to": "SceneViewer", "type": "forbids", "label": "no window/UI loop" },
-    { "from": "ModelConvert", "to": "GraphicsCore", "type": "forbids", "label": "cook-mesh is pure CPU" },
-    { "from": "ProgramBinder", "to": "RuntimeSlangBackend", "type": "forbids", "label": "no slang.h in binder" },
-    { "from": "ToasterSoftwareVtSystem", "to": "FullHardwareVtSystem", "type": "forbids", "label": "no HW Feedback or TiledResources" },
-    { "from": "VertexPullingVisRasterizer", "to": "MeshShaderVisRasterizer", "type": "forbids", "label": "no MeshShader/64b atomic/ExportDepth" }
+    {
+      "from": "SceneViewer",
+      "to": "GraphicsCore",
+      "type": "uses",
+      "label": "Initialize()"
+    },
+    {
+      "from": "SceneViewer",
+      "to": "LightingPolicy",
+      "type": "composes",
+      "label": "manages mode"
+    },
+    {
+      "from": "SceneViewer",
+      "to": "SceneManifest",
+      "type": "uses",
+      "label": "validates bake"
+    },
+    {
+      "from": "SceneViewer",
+      "to": "Renderer",
+      "type": "uses",
+      "label": "renders frame"
+    },
+    {
+      "from": "SceneViewer",
+      "to": "VirtualLightmapSystem",
+      "type": "uses",
+      "label": "Baked/Hybrid VLM"
+    },
+    {
+      "from": "SceneViewer",
+      "to": "ProbeVolumeSystem",
+      "type": "uses",
+      "label": "dynamic SH probes"
+    },
+    {
+      "from": "NyxBakerCLI",
+      "to": "GraphicsCore",
+      "type": "uses",
+      "label": "InitializeHeadless()"
+    },
+    {
+      "from": "NyxBakerCLI",
+      "to": "ModelConvert",
+      "type": "uses",
+      "label": "cook-mesh (CPU)"
+    },
+    {
+      "from": "NyxBakerCLI",
+      "to": "VirtualLightmapBaker",
+      "type": "uses",
+      "label": "bake-lighting"
+    },
+    {
+      "from": "NyxBakerCLI",
+      "to": "PathTracedProbeBaker",
+      "type": "uses",
+      "label": "bake-probes"
+    },
+    {
+      "from": "GraphicsCore",
+      "to": "DeviceCaps",
+      "type": "composes",
+      "label": "probes GPU tier"
+    },
+    {
+      "from": "GraphicsCore",
+      "to": "GpuMemory",
+      "type": "composes",
+      "label": "D3D12MA pools"
+    },
+    {
+      "from": "GraphicsCore",
+      "to": "SimdPlatform",
+      "type": "uses",
+      "label": "x64 / ARM64"
+    },
+    {
+      "from": "ProgramManager",
+      "to": "IShaderBackend",
+      "type": "composes",
+      "label": "runtime / DXIL"
+    },
+    {
+      "from": "ProgramManager",
+      "to": "ProgramBinder",
+      "type": "uses",
+      "label": "reflection/RS"
+    },
+    {
+      "from": "Renderer",
+      "to": "ProgramManager",
+      "type": "uses",
+      "label": "SM 6.2 / 6.6"
+    },
+    {
+      "from": "Renderer",
+      "to": "LightingPolicy",
+      "type": "uses",
+      "label": "mode branches"
+    },
+    {
+      "from": "Renderer",
+      "to": "DynamicLocalLightArray",
+      "type": "uses",
+      "label": "Hybrid CBV lights"
+    },
+    {
+      "from": "Renderer",
+      "to": "IDagCuller",
+      "type": "composes",
+      "label": "cull backend"
+    },
+    {
+      "from": "Renderer",
+      "to": "IVisBufferRasterizer",
+      "type": "composes",
+      "label": "vis rasterizer"
+    },
+    {
+      "from": "Renderer",
+      "to": "IShadowBackend",
+      "type": "composes",
+      "label": "shadow backend"
+    },
+    {
+      "from": "Renderer",
+      "to": "ObjectVelocityPass",
+      "type": "uses",
+      "label": "resolve + velocity"
+    },
+    {
+      "from": "Renderer",
+      "to": "GeometryStreaming",
+      "type": "uses",
+      "label": "VG chunks"
+    },
+    {
+      "from": "Renderer",
+      "to": "TextureStreaming",
+      "type": "uses",
+      "label": "VT streaming"
+    },
+    {
+      "from": "Renderer",
+      "to": "Reconstruction",
+      "type": "uses",
+      "label": "upscale/AA"
+    },
+    {
+      "from": "Reconstruction",
+      "to": "SpatialUpscalerBackend",
+      "type": "composes",
+      "label": "Compatibility tier"
+    },
+    {
+      "from": "TextureStreaming",
+      "to": "IVtSystem",
+      "type": "composes",
+      "label": "Full vs Toaster"
+    },
+    {
+      "from": "TextureStreaming",
+      "to": "NyxVtContainer",
+      "type": "uses",
+      "label": "reads .nyxvt v2"
+    },
+    {
+      "from": "VirtualLightmapSystem",
+      "to": "NyxVtContainer",
+      "type": "uses",
+      "label": "lockstep BC6H+BC7"
+    },
+    {
+      "from": "VirtualLightmapSystem",
+      "to": "TextureStreaming",
+      "type": "uses",
+      "label": "registers VLM"
+    },
+    {
+      "from": "ProbeVolumeSystem",
+      "to": "IrradianceProbeGrid",
+      "type": "composes",
+      "label": "SH9 P2"
+    },
+    {
+      "from": "ProbeVolumeSystem",
+      "to": "LocalReflectionProbeArray",
+      "type": "composes",
+      "label": "IBL P3"
+    },
+    {
+      "from": "ObjectVelocityPass",
+      "to": "VirtualLightmapSystem",
+      "type": "uses",
+      "label": "samples VLM"
+    },
+    {
+      "from": "ObjectVelocityPass",
+      "to": "ProbeVolumeSystem",
+      "type": "uses",
+      "label": "samples probes"
+    },
+    {
+      "from": "ModelConvert",
+      "to": "MeshletBuilder",
+      "type": "uses",
+      "label": "LOD + UV seams"
+    },
+    {
+      "from": "ModelConvert",
+      "to": "LightmapUvGenerator",
+      "type": "uses",
+      "label": "dedicated LM UV"
+    },
+    {
+      "from": "VirtualLightmapBaker",
+      "to": "ProxyBvhBuilder",
+      "type": "uses",
+      "label": "4-wide BVH"
+    },
+    {
+      "from": "VirtualLightmapBaker",
+      "to": "IGpuRayTracer",
+      "type": "uses",
+      "label": "ray batches"
+    },
+    {
+      "from": "VirtualLightmapBaker",
+      "to": "DirectXTexBcEncoder",
+      "type": "uses",
+      "label": "D3D11/CPU BC"
+    },
+    {
+      "from": "VirtualLightmapBaker",
+      "to": "NyxVtContainer",
+      "type": "produces",
+      "label": "writes VLM .nyxvt"
+    },
+    {
+      "from": "VirtualLightmapBaker",
+      "to": "SceneManifest",
+      "type": "produces",
+      "label": "writes hashes"
+    },
+    {
+      "from": "PathTracedProbeBaker",
+      "to": "ProxyBvhBuilder",
+      "type": "uses",
+      "label": "shares BVH"
+    },
+    {
+      "from": "PathTracedProbeBaker",
+      "to": "IGpuRayTracer",
+      "type": "uses",
+      "label": "shares tracer"
+    },
+    {
+      "from": "VirtualLightmapBaker",
+      "to": "MitsubaValidator",
+      "type": "uses",
+      "label": "MAE/SSIM check"
+    },
+    {
+      "from": "DirectXTexBcEncoder",
+      "to": "ProgressReporter",
+      "type": "uses",
+      "label": "cook-vt / VLM progress"
+    },
+    {
+      "from": "VirtualLightmapBaker",
+      "to": "ProgressReporter",
+      "type": "uses",
+      "label": "Stage 2/3 progress"
+    },
+    {
+      "from": "PathTracedProbeBaker",
+      "to": "ProgressReporter",
+      "type": "uses",
+      "label": "probe bake progress"
+    },
+    {
+      "from": "NyxBakerCLI",
+      "to": "ProgressReporter",
+      "type": "uses",
+      "label": "CLI progress"
+    },
+    {
+      "from": "NyxBakerCLI",
+      "to": "SceneViewer",
+      "type": "forbids",
+      "label": "no window/UI loop"
+    },
+    {
+      "from": "ModelConvert",
+      "to": "GraphicsCore",
+      "type": "forbids",
+      "label": "cook-mesh is pure CPU"
+    },
+    {
+      "from": "ProgramBinder",
+      "to": "RuntimeSlangBackend",
+      "type": "forbids",
+      "label": "no slang.h in binder"
+    },
+    {
+      "from": "ToasterSoftwareVtSystem",
+      "to": "FullHardwareVtSystem",
+      "type": "forbids",
+      "label": "no HW Feedback or TiledResources"
+    },
+    {
+      "from": "VertexPullingVisRasterizer",
+      "to": "MeshShaderVisRasterizer",
+      "type": "forbids",
+      "label": "no MeshShader/64b atomic/ExportDepth"
+    },
+    {
+      "from": "BfsIndirectDagCuller",
+      "to": "DualCurveLodConfig",
+      "label": "dual LOD curve",
+      "type": "uses"
+    },
+    {
+      "from": "SceneViewer",
+      "to": "HlodRuntimeManager",
+      "label": "Update(cameraPos)",
+      "type": "uses"
+    },
+    {
+      "from": "HlodRuntimeManager",
+      "to": "Renderer",
+      "label": "SRV_HLOD_CLUSTER_STATE_BUFFER",
+      "type": "uses"
+    },
+    {
+      "from": "NyxBakerCLI",
+      "to": "StaticMeshBatcher",
+      "label": "cook-mesh --batch-cell",
+      "type": "uses"
+    },
+    {
+      "from": "NyxBakerCLI",
+      "to": "HlodBuilder",
+      "label": "cook-mesh --build-hlod",
+      "type": "uses"
+    }
   ],
   "invariants": [
     {

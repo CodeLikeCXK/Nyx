@@ -146,12 +146,15 @@ static bool LoadMaterialsInternal(Model& model,
         (maxTextureSize == 0u) &&
         !(TextureStreaming::IsVirtualTexturingEnabled() && Graphics::g_bVirtualTexturingSupported) &&
         (caps.Tier == Graphics::FeatureTier::Compatibility || caps.IsUMA);
+    const uint32_t numTextures = (uint32_t)textureNames.size();
+    const uint32_t umaDetailCap = (numTextures > 2000u) ? 512u : 1024u;
+    const uint32_t umaAuxCap = (numTextures > 800u) ? 256u : 512u;
     if (applyUsageUmaCap)
     {
-        Utility::Printf("Compatibility/UMA tier without HW VT: capping resident textures (BaseColor/Normal=1024, Aux=512).\n");
+        Utility::Printf("Compatibility/UMA tier without HW VT (%u textures): capping resident textures (BaseColor/Normal=%u, Aux=%u).\n",
+            numTextures, umaDetailCap, umaAuxCap);
     }
     Utility::Printf("Model texture maximum dimension: %u (0 = original).\n", maxTextureSize);
-    const uint32_t numTextures = (uint32_t)textureNames.size();
     std::vector<uint32_t> perTextureMaxDim(numTextures, maxTextureSize);
     for (const MaterialTextureBindingData& binding : materialBindings)
     {
@@ -170,7 +173,7 @@ static bool LoadMaterialsInternal(Model& model,
             const bool isDetailMap =
                 (binding.Usage == MATERIAL_TEXTURE_USAGE_BASE_COLOR) ||
                 (binding.Usage == MATERIAL_TEXTURE_USAGE_NORMAL);
-            const uint32_t usageCap = isDetailMap ? 1024u : 512u;
+            const uint32_t usageCap = isDetailMap ? umaDetailCap : umaAuxCap;
             if (perTextureMaxDim[binding.TextureId] == 0u)
                 perTextureMaxDim[binding.TextureId] = usageCap;
             else
@@ -182,7 +185,7 @@ static bool LoadMaterialsInternal(Model& model,
         for (uint32_t ti = 0; ti < numTextures; ++ti)
         {
             if (perTextureMaxDim[ti] == 0u)
-                perTextureMaxDim[ti] = 512u;
+                perTextureMaxDim[ti] = umaAuxCap;
         }
     }
 

@@ -239,6 +239,13 @@ MeshletBuilder::IntermediateBuild MeshletBuilder::BuildGeometry(
 			}
 		}
 
+		if (buildArgs.settings.MaxLodLevels > 0u && lodLevel >= buildArgs.settings.MaxLodLevels)
+		{
+			for (auto gid : groupIds)
+				currentGroups[gid].ParrentError = kInfinity;
+			break;
+		}
+
 		// Build vertex locks (lock all position-only vertices shared across groups)
 		std::vector<unsigned char> vertexLock = baseVertexLocks;
 		BuildVertexLocksByGroups(currentGroups, groupIds, current, posRemap, buildArgs.vertexCount, vertexLock);

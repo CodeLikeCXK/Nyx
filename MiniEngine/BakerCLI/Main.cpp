@@ -1,5 +1,6 @@
 #include "glTFLoader.h"
 #include "ModelLoader.h"
+#include "HlodBuilder.h"
 #include "SceneManifest.h"
 #include "LightingPolicy.h"
 #include "TextureConvert.h"
@@ -51,7 +52,10 @@ namespace
         uint32_t SamplesPerTexel = 8u;
         uint32_t BounceCount = 2u;
         uint32_t ProbeGridDim = 8u;
+        uint32_t ProbeGridY = 0u;
         uint32_t MaxProxyTris = 400000u;
+        float VlmMinAreaSqMeters = -1.0f;
+        std::vector<Renderer::ProbeVolumeSpec> ExtraProbeVolumes;
         float SunAzimuthDeg = 30.0f;
         float SunElevationDeg = 55.0f;
         float SunAngularDiameterDeg = 0.533f;
@@ -59,6 +63,33 @@ namespace
         TextureBcQuality BcQuality = TextureBcQuality::Fast;
         uint32_t GpuChunkDim = 512u;
         uint32_t MaxTexDim = 0u;
+
+        // P2.5 Static Spatial Batching & HLOD options
+        float BatchCellSizeMeters = 0.0f;
+        uint32_t MaxBatchTriangles = 48000u;
+        float PreSimplifyRatio = 1.0f;
+        bool BuildHlod = false;
+        bool LegacyMeshletHlod = false;
+        float HlodClusterCellSize = 24.0f;
+        uint32_t HlodTargetClusterTris = 10000u;
+        float HlodSwitchDistance = 70.0f;
+        bool HlodDryRunDagCut = false;
+        bool HlodNoSimplify = false;
+        float HlodCullDebrisDiagMeters = 0.0f;
+        bool HlodLockBorder = true;
+        bool HlodAllowSloppy = false;
+        float HlodMaxErrorMeters = 0.05f;
+        float HlodRayBiasMeters = 0.03f;
+        float HlodRayTMinMeters = 0.015f;
+        bool HlodTwoSidedBake = true;
+        bool HlodProtectUpperDome = true;
+        uint32_t HlodUpperRefineHops = 1u;
+        float HlodUpperDomeYMeters = 25.0f;
+        float HlodCoarseMinDiagMeters = 4.0f;
+        float HlodCoarseTriSizeMeters = 1.50f;
+        uint32_t HlodCoarseRefineMaxHops = 2u;
+        bool HlodProtectCoarseRefined = true;
+        std::wstring HlodOutputPath;
     };
 
     void ComputeSunDirection(float azimuthDeg, float elevationDeg, float outDir[3])
@@ -81,15 +112,26 @@ namespace
             L"  NyxBakerCLI <command> [options]\n\n"
             L"Commands:\n"
             L"  cook-mesh       --input <scene.gltf> [--output <scene.mini>] [--force]\n"
+            L"                  [--batch-cell <m>] [--max-batch-tris <N>] [--pre-simplify <ratio>]\n"
+            L"                  [--build-hlod] [--hlod-cell <m>] [--hlod-tris <N>] [--hlod-switch-dist <m>]\n"
+            L"  cook-hlod       --input <scene.gltf> [--mini <scene.mini>] [--hlod-cell <m>] [--hlod-tris <N>] [--hlod-switch-dist <m>]\n"
+            L"                  [--static-hlod | --legacy-meshlet-hlod]\n"
+            L"                  [--hlod-dry-run] [--hlod-no-simplify] [--hlod-cull-debris <m>] [--hlod-out <path>]\n"
+            L"                  [--hlod-lock-border <0|1>] [--hlod-allow-sloppy <0|1>] [--hlod-max-error <m>]\n"
+            L"                  [--hlod-ray-bias <m>] [--hlod-ray-tmin <m>] [--hlod-twosided-bake <0|1>]\n"
+            L"                  [--hlod-protect-upper <0|1>] [--hlod-upper-refine-hops <0|1|2>] [--hlod-upper-y <m>]\n"
+            L"                  [--hlod-coarse-min-diag <m>] [--hlod-coarse-tri-size <m>] [--hlod-coarse-max-hops <0|1|2|3>] [--hlod-protect-coarse <0|1>]\n"
+            L"                  (default: fast P3.1 static HLOD .hlod.bin without modifying .mini; pass --legacy-meshlet-hlod for v2 Meshlet proxies)\n"
             L"  cook-vt         --input <scene.gltf> [--output <scene.nyxvt>] [--force]\n"
             L"                  [--encoder <auto|gpu|cpu>] [--bc-quality <fast|default|high>] [--gpu-chunk <N>] [--max-tex-dim <N>]\n"
             L"  cook-shaders    [--output <Shaders_sm62.nyxshdr>] [--warp]\n"
             L"  bake-lighting   [--input <scene.gltf>] [--mini <scene.mini>] [--force-gltf] [--probe-only] [--warp] [--verify-runtime]\n"
-            L"                  [--atlas-res <N>] [--spp <N>] [--bounces <N>] [--max-proxy-tris <N>]\n"
+            L"                  [--atlas-res <N>] [--spp <N>] [--bounces <N>] [--max-proxy-tris <N>] [--vlm-min-area <m2>]\n"
             L"                  [--encoder <auto|gpu|cpu>] [--gpu-chunk <N>] [--bc-quality <fast|default|high>]\n"
             L"                  [--sun-azimuth <deg>] [--sun-elevation <deg>] [--sun-diameter <deg>]\n"
             L"  bake-probes     [--input <scene.gltf>] [--mini <scene.mini>] [--force-gltf] [--probe-only] [--warp] [--verify-runtime]\n"
-            L"                  [--probe-grid <N>] [--spp <N>] [--max-proxy-tris <N>]\n\n"
+            L"                  [--probe-grid <N>] [--probe-grid-y <N>] [--spp <N>] [--max-proxy-tris <N>]\n"
+            L"                  [--probe-volume minX,minY,minZ,maxX,maxY,maxZ,nx,ny,nz]\n\n"
             L"Options:\n"
             L"  --help, -h         Show this help message\n"
             L"  --mini <path>      Explicit .mini cache for proxy extraction (auto-detected beside --input)\n"
@@ -145,6 +187,30 @@ namespace
                 outOpts.BounceCount = static_cast<uint32_t>(std::wcstoul(argv[++i], nullptr, 10));
             else if (arg == L"--probe-grid" && i + 1 < argc)
                 outOpts.ProbeGridDim = static_cast<uint32_t>(std::wcstoul(argv[++i], nullptr, 10));
+            else if (arg == L"--probe-grid-y" && i + 1 < argc)
+                outOpts.ProbeGridY = static_cast<uint32_t>(std::wcstoul(argv[++i], nullptr, 10));
+            else if (arg == L"--vlm-min-area" && i + 1 < argc)
+                outOpts.VlmMinAreaSqMeters = std::wcstof(argv[++i], nullptr);
+            else if (arg == L"--probe-volume" && i + 1 < argc)
+            {
+                const wchar_t* specStr = argv[++i];
+                Renderer::ProbeVolumeSpec spec = {};
+                if (swscanf_s(
+                        specStr,
+                        L"%f,%f,%f,%f,%f,%f,%u,%u,%u",
+                        &spec.BoundsMin[0], &spec.BoundsMin[1], &spec.BoundsMin[2],
+                        &spec.BoundsMax[0], &spec.BoundsMax[1], &spec.BoundsMax[2],
+                        &spec.GridDim[0], &spec.GridDim[1], &spec.GridDim[2]) == 9)
+                {
+                    spec.Priority = 1.0f + static_cast<float>(outOpts.ExtraProbeVolumes.size());
+                    outOpts.ExtraProbeVolumes.push_back(spec);
+                }
+                else
+                {
+                    std::fwprintf(stderr, L"Error: invalid --probe-volume format: %ls\n", specStr);
+                    return false;
+                }
+            }
             else if (arg == L"--max-proxy-tris" && i + 1 < argc)
                 outOpts.MaxProxyTris = static_cast<uint32_t>(std::wcstoul(argv[++i], nullptr, 10));
             else if (arg == L"--sun-azimuth" && i + 1 < argc)
@@ -181,6 +247,110 @@ namespace
             else if (arg == L"--max-tex-dim" && i + 1 < argc)
             {
                 outOpts.MaxTexDim = static_cast<uint32_t>(std::wcstoul(argv[++i], nullptr, 10));
+            }
+            else if (arg == L"--batch-cell" && i + 1 < argc)
+            {
+                outOpts.BatchCellSizeMeters = std::wcstof(argv[++i], nullptr);
+            }
+            else if (arg == L"--max-batch-tris" && i + 1 < argc)
+            {
+                outOpts.MaxBatchTriangles = static_cast<uint32_t>(std::wcstoul(argv[++i], nullptr, 10));
+            }
+            else if (arg == L"--pre-simplify" && i + 1 < argc)
+            {
+                outOpts.PreSimplifyRatio = std::wcstof(argv[++i], nullptr);
+            }
+            else if (arg == L"--build-hlod")
+            {
+                outOpts.BuildHlod = true;
+            }
+            else if (arg == L"--legacy-meshlet-hlod")
+            {
+                outOpts.LegacyMeshletHlod = true;
+            }
+            else if (arg == L"--static-hlod")
+            {
+                outOpts.LegacyMeshletHlod = false;
+            }
+            else if (arg == L"--hlod-cell" && i + 1 < argc)
+            {
+                outOpts.HlodClusterCellSize = std::wcstof(argv[++i], nullptr);
+            }
+            else if (arg == L"--hlod-tris" && i + 1 < argc)
+            {
+                outOpts.HlodTargetClusterTris = static_cast<uint32_t>(std::wcstoul(argv[++i], nullptr, 10));
+            }
+            else if (arg == L"--hlod-switch-dist" && i + 1 < argc)
+            {
+                outOpts.HlodSwitchDistance = std::wcstof(argv[++i], nullptr);
+            }
+            else if (arg == L"--hlod-dry-run")
+            {
+                outOpts.HlodDryRunDagCut = true;
+            }
+            else if (arg == L"--hlod-no-simplify")
+            {
+                outOpts.HlodNoSimplify = true;
+            }
+            else if (arg == L"--hlod-cull-debris" && i + 1 < argc)
+            {
+                outOpts.HlodCullDebrisDiagMeters = std::wcstof(argv[++i], nullptr);
+            }
+            else if (arg == L"--hlod-out" && i + 1 < argc)
+            {
+                outOpts.HlodOutputPath = argv[++i];
+            }
+            else if (arg == L"--hlod-lock-border" && i + 1 < argc)
+            {
+                outOpts.HlodLockBorder = (std::wcstoul(argv[++i], nullptr, 10) != 0u);
+            }
+            else if (arg == L"--hlod-allow-sloppy" && i + 1 < argc)
+            {
+                outOpts.HlodAllowSloppy = (std::wcstoul(argv[++i], nullptr, 10) != 0u);
+            }
+            else if (arg == L"--hlod-max-error" && i + 1 < argc)
+            {
+                outOpts.HlodMaxErrorMeters = std::wcstof(argv[++i], nullptr);
+            }
+            else if (arg == L"--hlod-ray-bias" && i + 1 < argc)
+            {
+                outOpts.HlodRayBiasMeters = std::wcstof(argv[++i], nullptr);
+            }
+            else if (arg == L"--hlod-ray-tmin" && i + 1 < argc)
+            {
+                outOpts.HlodRayTMinMeters = std::wcstof(argv[++i], nullptr);
+            }
+            else if (arg == L"--hlod-twosided-bake" && i + 1 < argc)
+            {
+                outOpts.HlodTwoSidedBake = (std::wcstoul(argv[++i], nullptr, 10) != 0u);
+            }
+            else if (arg == L"--hlod-protect-upper" && i + 1 < argc)
+            {
+                outOpts.HlodProtectUpperDome = (std::wcstoul(argv[++i], nullptr, 10) != 0u);
+            }
+            else if (arg == L"--hlod-upper-refine-hops" && i + 1 < argc)
+            {
+                outOpts.HlodUpperRefineHops = static_cast<uint32_t>(std::wcstoul(argv[++i], nullptr, 10));
+            }
+            else if (arg == L"--hlod-upper-y" && i + 1 < argc)
+            {
+                outOpts.HlodUpperDomeYMeters = std::wcstof(argv[++i], nullptr);
+            }
+            else if (arg == L"--hlod-coarse-min-diag" && i + 1 < argc)
+            {
+                outOpts.HlodCoarseMinDiagMeters = std::wcstof(argv[++i], nullptr);
+            }
+            else if (arg == L"--hlod-coarse-tri-size" && i + 1 < argc)
+            {
+                outOpts.HlodCoarseTriSizeMeters = std::wcstof(argv[++i], nullptr);
+            }
+            else if (arg == L"--hlod-coarse-max-hops" && i + 1 < argc)
+            {
+                outOpts.HlodCoarseRefineMaxHops = static_cast<uint32_t>(std::wcstoul(argv[++i], nullptr, 10));
+            }
+            else if (arg == L"--hlod-protect-coarse" && i + 1 < argc)
+            {
+                outOpts.HlodProtectCoarseRefined = (std::wcstoul(argv[++i], nullptr, 10) != 0u);
             }
         }
 
@@ -243,6 +413,8 @@ public:
     {
         if (opts.Command == L"cook-mesh")
             return RunCookMesh(opts);
+        if (opts.Command == L"cook-hlod")
+            return RunCookHlod(opts);
         if (opts.Command == L"cook-vt")
             return RunCookVt(opts);
         if (opts.Command == L"cook-shaders")
@@ -255,6 +427,112 @@ public:
         std::fwprintf(stderr, L"Error: Unknown command '%ls'\n", opts.Command.c_str());
         PrintUsage();
         return 2;
+    }
+
+    int RunCookHlod(const BakerCliOptions& opts)
+    {
+        std::setvbuf(stdout, nullptr, _IONBF, 0);
+        if (opts.InputPath.empty() && opts.MiniPath.empty())
+        {
+            std::fwprintf(stderr, L"Error: cook-hlod requires --input <scene.gltf> (or --mini <scene.mini>)\n");
+            return 2;
+        }
+
+        const std::wstring targetMini = !opts.MiniPath.empty()
+            ? opts.MiniPath
+            : (!opts.OutputPath.empty()
+                ? opts.OutputPath
+                : (Utility::ToLower(Utility::GetFileExtension(opts.InputPath)) == L"mini"
+                    ? opts.InputPath
+                    : (Utility::RemoveExtension(opts.InputPath) + L".mini")));
+
+        std::error_code ec;
+        const bool miniExists = std::filesystem::is_regular_file(targetMini, ec) && !ec;
+        if (miniExists && opts.BatchCellSizeMeters <= 0.0f)
+        {
+            Renderer::ToasterCookOptions cookOpts;
+            cookOpts.BuildHlod = true;
+            cookOpts.HlodClusterCellSize = opts.HlodClusterCellSize;
+            cookOpts.HlodTargetClusterTris = opts.HlodTargetClusterTris;
+            cookOpts.HlodSwitchDistance = opts.HlodSwitchDistance;
+            cookOpts.HlodDryRunDagCut = opts.HlodDryRunDagCut;
+            cookOpts.HlodNoSimplify = opts.HlodNoSimplify;
+            cookOpts.HlodCullDebrisDiagMeters = opts.HlodCullDebrisDiagMeters;
+            cookOpts.HlodLockBorder = opts.HlodLockBorder;
+            cookOpts.HlodAllowSloppy = opts.HlodAllowSloppy;
+            cookOpts.HlodMaxErrorMeters = opts.HlodMaxErrorMeters;
+            cookOpts.HlodRayBiasMeters = opts.HlodRayBiasMeters;
+            cookOpts.HlodRayTMinMeters = opts.HlodRayTMinMeters;
+            cookOpts.HlodTwoSidedBake = opts.HlodTwoSidedBake;
+            cookOpts.HlodProtectUpperDome = opts.HlodProtectUpperDome;
+            cookOpts.HlodUpperRefineHops = opts.HlodUpperRefineHops;
+            cookOpts.HlodUpperDomeYMeters = opts.HlodUpperDomeYMeters;
+            cookOpts.HlodCoarseMinDiagMeters = opts.HlodCoarseMinDiagMeters;
+            cookOpts.HlodCoarseTriSizeMeters = opts.HlodCoarseTriSizeMeters;
+            cookOpts.HlodCoarseRefineMaxHops = opts.HlodCoarseRefineMaxHops;
+            cookOpts.HlodProtectCoarseRefined = opts.HlodProtectCoarseRefined;
+            cookOpts.HlodOutputPath = opts.HlodOutputPath;
+            cookOpts.OutputHlodSidecarPath = Utility::RemoveExtension(targetMini) + L".nyxhlod";
+
+            if (!opts.LegacyMeshletHlod)
+            {
+                std::wprintf(
+                    L"[cook-hlod] P3.1 Static HLOD (.hlod.bin) from read-only .mini: %ls (cell=%.1fm tris=%u switchDist=%.1fm dryRun=%d noSimp=%d lockBorder=%d allowSloppy=%d maxErr=%.3fm bias=%.3fm tMin=%.3fm twoSided=%d upperY=%.1fm hops=%u protUpper=%d minDiag=%.1fm coarseTri=%.2fm coarseHops=%u protCoarse=%d cullDebris=%.2fm)\n",
+                    targetMini.c_str(), opts.HlodClusterCellSize, opts.HlodTargetClusterTris, opts.HlodSwitchDistance,
+                    opts.HlodDryRunDagCut ? 1 : 0, opts.HlodNoSimplify ? 1 : 0,
+                    opts.HlodLockBorder ? 1 : 0, opts.HlodAllowSloppy ? 1 : 0, opts.HlodMaxErrorMeters,
+                    opts.HlodRayBiasMeters, opts.HlodRayTMinMeters, opts.HlodTwoSidedBake ? 1 : 0,
+                    opts.HlodUpperDomeYMeters, opts.HlodUpperRefineHops, opts.HlodProtectUpperDome ? 1 : 0,
+                    opts.HlodCoarseMinDiagMeters, opts.HlodCoarseTriSizeMeters, opts.HlodCoarseRefineMaxHops, opts.HlodProtectCoarseRefined ? 1 : 0,
+                    opts.HlodCullDebrisDiagMeters);
+                Renderer::StaticHlodBuildStats staticStats;
+                if (!Renderer::BuildStaticHlodBinaryFromMini(targetMini, cookOpts, staticStats))
+                {
+                    std::fwprintf(stderr, L"Error: BuildStaticHlodBinaryFromMini failed for: %ls\n", targetMini.c_str());
+                    return 1;
+                }
+                if (opts.HlodDryRunDagCut)
+                {
+                    std::wprintf(L"[cook-hlod] Dry-run complete (no .hlod.bin written).\n");
+                    return 0;
+                }
+                std::wprintf(
+                    L"[cook-hlod] Static HLOD (.hlod.bin) done: clusters=%u coveredChildren=%u legacyProxiesSuppressed=%u verts=%u tris=%llu size=%.2f MiB\n",
+                    staticStats.ClustersBuilt, staticStats.CoveredChildDraws, staticStats.LegacyProxyDrawsSuppressed,
+                    staticStats.TotalVertices, static_cast<unsigned long long>(staticStats.TotalTriangles),
+                    static_cast<double>(staticStats.OutputFileBytes) / (1024.0 * 1024.0));
+                return 0;
+            }
+
+            std::wprintf(
+                L"[cook-hlod] Legacy HLOD v2 Meshlet rebuild on existing .mini: %ls (cell=%.1fm tris=%u switchDist=%.1fm)\n",
+                targetMini.c_str(), opts.HlodClusterCellSize, opts.HlodTargetClusterTris, opts.HlodSwitchDistance);
+
+            Renderer::HlodBuildStats stats;
+            if (!Renderer::RebuildSpatialHlodInExistingMini(targetMini, cookOpts, stats))
+            {
+                std::fwprintf(stderr, L"Error: RebuildSpatialHlodInExistingMini failed for: %ls\n", targetMini.c_str());
+                return 1;
+            }
+            std::wprintf(
+                L"[cook-hlod] Done: clusters=%u coveredChildren=%u proxyDraws=%u proxyTris=%llu addedRootPages=%u\n",
+                stats.ClustersBuilt, stats.CoveredChildDraws, stats.ProxyDrawsAppended,
+                static_cast<unsigned long long>(stats.SimplifiedProxyTris), stats.AddedRootPages);
+            return 0;
+        }
+
+        if (opts.InputPath.empty())
+        {
+            std::fwprintf(stderr, L"Error: target .mini not found and no --input glTF provided: %ls\n", targetMini.c_str());
+            return 1;
+        }
+
+        BakerCliOptions fullOpts = opts;
+        fullOpts.BuildHlod = true;
+        fullOpts.ForceRebuild = true;
+        if (fullOpts.BatchCellSizeMeters <= 0.0f)
+            fullOpts.BatchCellSizeMeters = 16.0f;
+        return RunCookMesh(fullOpts);
     }
 
     int RunCookMesh(const BakerCliOptions& opts)
@@ -284,9 +562,29 @@ public:
             return 1;
         }
 
+        Renderer::ToasterCookOptions cookOpts;
+        cookOpts.BatchCellSizeMeters = opts.BatchCellSizeMeters;
+        cookOpts.MaxBatchTriangles = opts.MaxBatchTriangles;
+        cookOpts.PreSimplifyRatio = opts.PreSimplifyRatio;
+        cookOpts.BuildHlod = opts.BuildHlod;
+        cookOpts.HlodClusterCellSize = opts.HlodClusterCellSize;
+        cookOpts.HlodTargetClusterTris = opts.HlodTargetClusterTris;
+        cookOpts.HlodSwitchDistance = opts.HlodSwitchDistance;
+        if (cookOpts.BuildHlod)
+            cookOpts.OutputHlodSidecarPath = Utility::RemoveExtension(outputMini) + L".nyxhlod";
+
+        if (cookOpts.BatchCellSizeMeters > 0.0f || cookOpts.PreSimplifyRatio < 0.99f || cookOpts.BuildHlod)
+        {
+            std::wprintf(
+                L"[cook-mesh] P2.5 options: batchCell=%.1fm maxBatchTris=%u preSimplify=%.2f buildHlod=%d hlodCell=%.1fm hlodTris=%u switchDist=%.1fm\n",
+                cookOpts.BatchCellSizeMeters, cookOpts.MaxBatchTriangles, cookOpts.PreSimplifyRatio,
+                cookOpts.BuildHlod ? 1 : 0, cookOpts.HlodClusterCellSize, cookOpts.HlodTargetClusterTris,
+                cookOpts.HlodSwitchDistance);
+        }
+
         Renderer::ModelData modelData;
         Renderer::GlobalStreamingContext streamCtx;
-        if (!Renderer::BuildModel(modelData, asset, streamCtx))
+        if (!Renderer::BuildModel(modelData, asset, streamCtx, cookOpts))
         {
             std::fwprintf(stderr, L"Error: Renderer::BuildModel failed for: %ls\n", opts.InputPath.c_str());
             return 1;
@@ -412,8 +710,8 @@ public:
         Renderer::ProxySceneGeometry scene;
         if (!miniPath.empty())
         {
-            std::wprintf(L"[bake-lighting] Extracting proxy geometry from .mini: %ls\n", miniPath.c_str());
-            if (!bvhBuilder.ExtractProxyLodFromMini(miniPath, scene, opts.MaxProxyTris, opts.AtlasResolution, true))
+            std::wprintf(L"[bake-lighting] Extracting proxy geometry from .mini: %ls (vlmMinArea=%.3f)\n", miniPath.c_str(), opts.VlmMinAreaSqMeters);
+            if (!bvhBuilder.ExtractProxyLodFromMini(miniPath, scene, opts.MaxProxyTris, opts.AtlasResolution, true, opts.VlmMinAreaSqMeters))
             {
                 std::fwprintf(stderr, L"Error: ProxyBvhBuilder::ExtractProxyLodFromMini failed.\n");
                 Graphics::ShutdownHeadless();
@@ -430,7 +728,7 @@ public:
                 Graphics::ShutdownHeadless();
                 return 1;
             }
-            if (!bvhBuilder.ExtractProxyLodFromGltf(asset, scene, opts.MaxProxyTris, opts.AtlasResolution, true))
+            if (!bvhBuilder.ExtractProxyLodFromGltf(asset, scene, opts.MaxProxyTris, opts.AtlasResolution, true, opts.VlmMinAreaSqMeters))
             {
                 std::fwprintf(stderr, L"Error: ProxyBvhBuilder::ExtractProxyLodFromGltf failed.\n");
                 Graphics::ShutdownHeadless();
@@ -667,22 +965,43 @@ public:
         Renderer::ProbeBakeConfig cfg;
         const uint32_t gDim = std::max(2u, opts.ProbeGridDim);
         cfg.GridDim[0] = gDim;
-        cfg.GridDim[1] = std::clamp(gDim / 3u, 2u, 6u);
+        cfg.GridDim[1] = (opts.ProbeGridY > 0u) ? opts.ProbeGridY : std::clamp(gDim / 3u, 3u, 6u);
         cfg.GridDim[2] = gDim;
         cfg.SamplesPerProbe = std::max(16u, opts.SamplesPerTexel);
+        cfg.TightPercentilePrimaryBounds = true;
+        cfg.ExtraVolumes = opts.ExtraProbeVolumes;
         ComputeSunDirection(opts.SunAzimuthDeg, opts.SunElevationDeg, cfg.SunDirection);
 
         std::wprintf(
-            L"[bake-probes] Scene sourceTris=%u, proxyTris=%zu, bvh4Nodes=%zu, grid=%ux%ux%u\n",
+            L"[bake-probes] Scene sourceTris=%u, proxyTris=%zu, bvh4Nodes=%zu, primaryGrid=%ux%ux%u, extraVolumes=%zu\n",
             scene.SourceTriangleCount,
             scene.Triangles.size(),
             blas.Nodes.size(),
             cfg.GridDim[0],
             cfg.GridDim[1],
-            cfg.GridDim[2]);
+            cfg.GridDim[2],
+            cfg.ExtraVolumes.size());
 
         Renderer::PathTracedProbeBaker probeBaker(&rayTracer);
         probeBaker.RelocateTrappedProbes(scene, blas, cfg);
+        for (size_t vi = 0; vi < probeBaker.GetVolumes().size(); ++vi)
+        {
+            const Renderer::ProbeVolumeDesc& vd = probeBaker.GetVolumes()[vi];
+            uint32_t validInVol = 0u;
+            for (uint32_t pi = 0u; pi < vd.ProbeCount; ++pi)
+            {
+                if (probeBaker.GetProbes()[vd.ProbeOffset + pi].Validity > 0.01f)
+                    ++validInVol;
+            }
+            std::wprintf(
+                L"[bake-probes] Volume[%zu] prio=%.1f dim=%ux%ux%u origin=(%.1f,%.1f,%.1f) spacing=(%.2f,%.2f,%.2f) valid=%u/%u\n",
+                vi,
+                vd.Priority,
+                vd.GridDim[0], vd.GridDim[1], vd.GridDim[2],
+                vd.GridOrigin[0], vd.GridOrigin[1], vd.GridOrigin[2],
+                vd.CellSpacing[0], vd.CellSpacing[1], vd.CellSpacing[2],
+                validInVol, vd.ProbeCount);
+        }
 
         ComputeContext* gpuCtx = rayTracer.IsUsingGpuCompute() ? &ComputeContext::Begin(L"BakeProbes") : nullptr;
         const bool baked = probeBaker.BakeIrradianceSh9Grid(gpuCtx, scene, blas, cfg);
@@ -807,13 +1126,16 @@ public:
         {
             ProgramDesc* d = addCompute("BfsDagCull BeginPass", "VirtualGeometry/BfsDagCull.slang", "bfsBeginPassMain", ProgramUtils::BindlessMode::None);
             d->AddRootBufferUAV("g_TaskQueueStateUAV");
+            d->AddRootBufferUAV("g_LevelDispatchArgsUAV");
         }
         {
             ProgramDesc* d = addCompute("BfsDagCull AdvanceLevel", "VirtualGeometry/BfsDagCull.slang", "bfsAdvanceLevelMain", ProgramUtils::BindlessMode::None);
             d->AddRootBufferUAV("g_TaskQueueStateUAV");
+            d->AddRootBufferUAV("g_LevelDispatchArgsUAV");
         }
         {
             ProgramDesc* d = addCompute("BfsDagCull ExpandNodes", "VirtualGeometry/BfsDagCull.slang", "bfsExpandNodesMain", ProgramUtils::BindlessMode::ResourceHeap);
+            d->AddStaticSampler("g_HZBSampler", pointSamplerDesc);
             d->AddRootBufferUAV("g_TaskQueueStateUAV");
             d->AddRootBufferUAV("g_TaskQueueUAV");
             d->AddRootBufferUAV("g_CandidateMeshletUAV");
@@ -821,6 +1143,7 @@ public:
         }
         {
             ProgramDesc* d = addCompute("BfsDagCull CullMeshlets", "VirtualGeometry/BfsDagCull.slang", "bfsCullMeshletsMain", ProgramUtils::BindlessMode::ResourceHeap);
+            d->AddStaticSampler("g_HZBSampler", pointSamplerDesc);
             d->AddRootBufferUAV("g_TaskQueueStateUAV");
             d->AddRootBufferUAV("g_TaskQueueUAV");
             d->AddRootBufferUAV("g_CandidateMeshletUAV");
@@ -872,6 +1195,11 @@ public:
             ProgramDesc* d = addGraphics("ProbeSphereDebug",
                 "Lighting/ProbeSphereDebug.slang", "vertexMain", "pixelMain", ProgramUtils::BindlessMode::None);
             d->AddRootBufferSRV("g_Sh9ProbeGrid");
+        }
+        {
+            ProgramDesc* d = addGraphics("StaticHlodGBuffer",
+                "VirtualGeometry/StaticHlodGBuffer.slang", "vertexMain", "pixelMain", ProgramUtils::BindlessMode::ResourceAndSamplerHeap);
+            d->AddRootBufferSRV("g_HlodVertices");
         }
         {
             ProgramDesc* d = addCompute("Trace4WideBvh", "Baker/Trace4WideBvh.slang", "computeMain", ProgramUtils::BindlessMode::None);

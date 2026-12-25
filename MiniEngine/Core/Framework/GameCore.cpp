@@ -23,6 +23,7 @@
 #include "DepthOfField.h"
 #include "MotionBlur.h"
 #include "Display.h"
+#include "EngineTuning.h"
 #include "ImGuiManager.h"
 #include "Util/CommandLineArg.h"
 #include <shellapi.h>
@@ -87,6 +88,10 @@ namespace GameCore
         ImGuiManager::NewFrame();
         EngineProfiling::Update();
         EngineTuning::Update(DeltaTime);
+        const bool altHeld = (::GetKeyState(VK_MENU) & 0x8000) != 0;
+        const bool wantUiMode = EngineTuning::IsFocused() || altHeld;
+        ImGuiManager::SetUiModeActive(wantUiMode);
+        GameInput::SetInputMode(wantUiMode ? GameInput::InputMode::UI : GameInput::InputMode::Game);
 
         const TemporalEffects::Mode temporalMode = game.GetTemporalMode();
         const bool usesDlss = temporalMode >= TemporalEffects::Mode::DLAA;
@@ -119,6 +124,10 @@ namespace GameCore
         }
         ColorBuffer& frameColor = game.GetFrameColor();
 
+        // Build EngineTuning/Profiler ImGui draw lists BEFORE opening UiContext so UI callbacks
+        // never call IdleGPU() or modify descriptor heaps mid-recording.
+        EngineTuning::BuildImGui( 10.0f, 40.0f, 1900.0f, 1040.0f );
+
         {
             ScopedTimer _uiProf(L"Render UI");
             GraphicsContext& UiContext = GraphicsContext::Begin(L"Render UI");
@@ -129,10 +138,10 @@ namespace GameCore
             game.RenderUI(UiContext);
             UiContext.SetRenderTarget(g_OverlayBuffer.GetRTV());
             UiContext.SetViewportAndScissor(0, 0, g_OverlayBuffer.GetWidth(), g_OverlayBuffer.GetHeight());
-            EngineTuning::Display( UiContext, 10.0f, 40.0f, 1900.0f, 1040.0f );
             ImGuiManager::Render(UiContext);
 
-            UiContext.Finish();
+            const uint64_t uiFence = UiContext.Finish();
+            ImGuiManager::NotifyRenderSubmitted(uiFence);
         }
 
         {
@@ -297,9 +306,6 @@ namespace GameCore
     //--------------------------------------------------------------------------------------
     LRESULT CALLBACK WndProc( HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam )
     {
-        if (IsMouseButtonMessage(message))
-            ImGuiManager::NotifyInputCaptured(false, false, true);
-
         if (message == WM_SYSKEYDOWN)
         {
             if (wParam == VK_F4)
@@ -350,8 +356,27 @@ namespace GameCore
             return true;
         }
 
+        if (ImGuiManager::IsUiModeActive() && IsMouseMessage(message))
+        {
+            if (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN)
+            {
+                if (::GetFocus() != hWnd)
+                    ::SetFocus(hWnd);
+            }
+            return 0;
+        }
+
         switch( message )
         {
+        case WM_CAPTURECHANGED:
+            if (!ImGuiManager::IsUiModeActive())
+                ImGuiManager::ClearMouseState();
+            break;
+
+        case WM_KILLFOCUS:
+            ImGuiManager::ClearMouseState();
+            break;
+
         case WM_CLOSE:
             RequestExit();
             DestroyWindow(hWnd);

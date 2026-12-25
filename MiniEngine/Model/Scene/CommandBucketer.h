@@ -17,6 +17,7 @@ namespace DrawCommandManager
     StructuredBuffer& GetTaskQueueStateGPU();
     ByteAddressBuffer& GetTaskQueueGPU();
     StructuredBuffer& GetVisibleMeshletBufferGPU();
+    ByteAddressBuffer& GetVisibleMeshletRasterMetaGPU();
     StructuredBuffer& GetIndirectDispatchMeshGPU();
     ByteAddressBuffer& GetMeshletBatchGPU();
     ByteAddressBuffer& GetCandidateMeshletGPU();

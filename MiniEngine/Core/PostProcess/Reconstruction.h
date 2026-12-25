@@ -36,6 +36,10 @@ namespace Reconstruction
     void Initialize();
     void Shutdown();
     bool IsInitialized();
+    void SetTargetRenderResolution(uint32_t width, uint32_t height);
+    void SetTargetRenderHeight(uint32_t height);
+    void CycleToasterResolutionPreset();
+    const char* GetToasterResolutionPresetLabel();
     void SetSettings(const ReconstructionSettings& settings);
     const ReconstructionSettings& GetSettings();
     const Status& GetStatus();

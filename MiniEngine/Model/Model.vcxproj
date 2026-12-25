@@ -138,8 +138,13 @@
     <ClInclude Include="VirtualTexture\MaterialBindingTable.h" />
     <ClInclude Include="AssetBuild\MeshConvert.h" />
     <ClInclude Include="AssetBuild\MeshletBuilder.h" />
+    <ClInclude Include="AssetBuild\StaticMeshBatcher.h" />
+    <ClInclude Include="AssetBuild\HlodBuilder.h" />
     <ClInclude Include="Shared\MeshletStructs.h" />
     <ClInclude Include="Scene\Model.h" />
+    <ClInclude Include="Shared\StaticHlodFormat.h" />
+    <ClInclude Include="Scene\StaticHlodRenderer.h" />
+    <ClInclude Include="Scene\HlodRuntimeManager.h" />
     <ClInclude Include="Scene\ModelInstanceManager.h" />
     <ClInclude Include="Scene\ObjectMotion.h" />
     <ClInclude Include="Scene\SceneObjectUpdate.h" />
@@ -212,7 +217,11 @@
     <ClCompile Include="VirtualTexture\MaterialBindingTable.cpp" />
     <ClCompile Include="AssetBuild\MeshConvert.cpp" />
     <ClCompile Include="AssetBuild\MeshletBuilder.cpp" />
+    <ClCompile Include="AssetBuild\StaticMeshBatcher.cpp" />
+    <ClCompile Include="AssetBuild\HlodBuilder.cpp" />
     <ClCompile Include="Scene\Model.cpp" />
+    <ClCompile Include="Scene\StaticHlodRenderer.cpp" />
+    <ClCompile Include="Scene\HlodRuntimeManager.cpp" />
     <ClCompile Include="AssetBuild\ModelConvert.cpp" />
     <ClCompile Include="Scene\ModelInstanceManager.cpp" />
     <ClCompile Include="Scene\ModelLoader.cpp" />
@@ -238,6 +247,7 @@
     <None Include="Shaders\VirtualGeometry\DAGCull.slang" />
     <None Include="Shaders\VirtualGeometry\BfsDagCull.slang" />
     <None Include="Shaders\VirtualGeometry\VBufferVS.slang" />
+    <None Include="Shaders\VirtualGeometry\StaticHlodGBuffer.slang" />
     <None Include="Shaders\Baker\Trace4WideBvh.slang" />
     <None Include="Shaders\Lighting\DeferredLighting.slang" />
     <None Include="Shaders\Common\GBufferCommon.h.slang" />

@@ -15,9 +15,17 @@
 
 namespace GameInput
 {
+    enum class InputMode
+    {
+        Game,
+        UI
+    };
+
     void Initialize();
     void Shutdown();
     void Update( float frameDelta );
+    void SetInputMode( InputMode mode );
+    InputMode GetInputMode();
 
     enum DigitalInput
     {

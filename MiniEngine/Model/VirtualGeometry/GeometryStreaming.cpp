@@ -14,6 +14,8 @@
 #include "Math/SimdPlatform.h"
 #include "DeviceCaps.h"
 #include <algorithm>
+#include <bit>
+#include <cfloat>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -22,6 +24,7 @@
 #include <cassert>
 #include <system_error>
 #include <chrono>
+#include <unordered_map>
 
 namespace GeometryStreaming
 {
@@ -77,12 +80,51 @@ namespace GeometryStreaming
 
     static BoolVar s_AdaptiveLod("Renderer/Geometry Streaming/Adaptive LOD", true);
     static Graphics::VideoMemoryPressureBias s_PressureBias;
+    static float s_VgSoftLodScale = 1.0f;
+    static float s_TargetSoftLodScale = 1.0f;
+    static uint32_t s_EvictablePagesLastFrame = 0u;
+    static uint32_t s_EvictedLastFrame = 0u;
+    static uint32_t s_EvictedTotal = 0u;
+    static DirectX::XMFLOAT3 s_CameraPos = { 0.0f, 0.0f, 0.0f };
+    static bool s_HasCameraPos = false;
 
     std::deque<uint32_t> m_PagesToLoad;
     std::vector<uint32_t> m_PendingSortScratch;
     // Main bits describe the latest main cull; shadow bits persist until installation.
     std::vector<uint8_t> m_GroupRequests;
     std::vector<uint8_t> m_PagePriorities;
+    std::vector<float> m_PageMaxError;
+    std::vector<DirectX::XMFLOAT4> m_PageWorldSpheres; // xyz = center, w = radius (<0 = invalid)
+    std::vector<uint32_t> m_PageRequestCounts;
+    std::vector<float> m_PageSortScores;
+
+    static void MergeWorldSphere(DirectX::XMFLOAT4& dst, const DirectX::XMFLOAT4& src)
+    {
+        if (src.w < 0.0f)
+            return;
+        if (dst.w < 0.0f)
+        {
+            dst = src;
+            return;
+        }
+        const float dx = src.x - dst.x;
+        const float dy = src.y - dst.y;
+        const float dz = src.z - dst.z;
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (dst.w >= dist + src.w)
+            return;
+        if (src.w >= dist + dst.w)
+        {
+            dst = src;
+            return;
+        }
+        const float newR = 0.5f * (dst.w + src.w + dist);
+        const float t = (dist > 1e-6f) ? ((newR - dst.w) / dist) : 0.0f;
+        dst.x += dx * t;
+        dst.y += dy * t;
+        dst.z += dz * t;
+        dst.w = newR;
+    }
     struct ActiveGroupRequest {
         uint32_t Group;
         uint32_t Page;
@@ -120,6 +162,7 @@ namespace GeometryStreaming
         Graphics::VideoMemoryPressure pressure = Graphics::VideoMemoryPressure::Ample,
         Clock::time_point now = Clock::now());
     static void UpdatePageResidency(uint32_t currentFrame, bool allowEviction, Graphics::VideoMemoryPressure pressure, Clock::time_point now);
+    static void EvictHardCapHeadroom(uint32_t currentFrame, Clock::time_point now);
 
 	std::vector<uint32_t> m_DirtyGroupIndices;
 	std::vector<std::vector<uint8_t>> m_RecycledPageBuffers;
@@ -707,9 +750,8 @@ namespace GeometryStreaming
         }
 
         const uint32_t wordCount = RequestWordCount(m_GroupCount);
-        for (uint32_t wordIndex = 0; wordIndex < wordCount; ++wordIndex)
+        auto processWord = [&](uint32_t wordIndex, uint32_t word)
         {
-            uint32_t word = words[wordIndex];
             while (word != 0u)
             {
                 const unsigned long bit = SimdPlatform::BitScanForward32(word);
@@ -730,7 +772,22 @@ namespace GeometryStreaming
                 else if (prev != 0 && next == 0)
                     m_ActiveGroupsDirty = true;
             }
+        };
+
+        uint32_t wordIndex = 0u;
+        for (; wordIndex + 1u < wordCount; wordIndex += 2u)
+        {
+            const uint32_t w0 = words[wordIndex];
+            const uint32_t w1 = words[wordIndex + 1u];
+            if ((static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32)) == 0ull)
+                continue;
+            if (w0 != 0u)
+                processWord(wordIndex, w0);
+            if (w1 != 0u)
+                processWord(wordIndex + 1u, w1);
         }
+        if (wordIndex < wordCount && words[wordIndex] != 0u)
+            processWord(wordIndex, words[wordIndex]);
     }
 
     static void RebuildPendingPages()
@@ -741,7 +798,10 @@ namespace GeometryStreaming
             --m_PendingPageCount;
         }
         for (uint32_t page : m_ActivePriorityPages)
+        {
             m_PagePriorities[page] = 0;
+            m_PageRequestCounts[page] = 0u;
+        }
         m_ActivePriorityPages.clear();
 
         size_t write = 0;
@@ -755,18 +815,44 @@ namespace GeometryStreaming
                 m_ActivePriorityPages.push_back(entry.Page);
             if (req > prevPriority)
                 m_PagePriorities[entry.Page] = req;
+            ++m_PageRequestCounts[entry.Page];
         }
         m_ActiveRequestGroups.resize(write);
         m_ActiveGroupsDirty = false;
 
         m_PendingSortScratch.clear();
         for (uint32_t page : m_ActivePriorityPages)
+        {
             if (!m_PageTableCPU[page].IsLoading &&
                 m_PageTableCPU[page].ChunkIndex == INVALID_CHUNK_INDEX)
+            {
+                if (m_PageMaxError[page] >= FLT_MAX * 0.5f)
+                {
+                    m_PageSortScores[page] = FLT_MAX;
+                }
+                else
+                {
+                    float dist = 1.0f;
+                    if (s_HasCameraPos && page < m_PageWorldSpheres.size() && m_PageWorldSpheres[page].w >= 0.0f)
+                    {
+                        const DirectX::XMFLOAT4& sp = m_PageWorldSpheres[page];
+                        const float dx = s_CameraPos.x - sp.x;
+                        const float dy = s_CameraPos.y - sp.y;
+                        const float dz = s_CameraPos.z - sp.z;
+                        dist = std::max(0.5f, std::sqrt(dx * dx + dy * dy + dz * dz) - sp.w);
+                    }
+                    const float multiBoost = 1.0f + 0.15f * static_cast<float>(std::min(m_PageRequestCounts[page], 8u));
+                    m_PageSortScores[page] = (m_PageMaxError[page] / dist) * multiBoost;
+                }
                 m_PendingSortScratch.push_back(page);
+            }
+        }
         std::sort(m_PendingSortScratch.begin(), m_PendingSortScratch.end(), [](uint32_t a, uint32_t b) {
-            return m_PagePriorities[a] != m_PagePriorities[b]
-                ? m_PagePriorities[a] > m_PagePriorities[b] : a < b;
+            if (m_PagePriorities[a] != m_PagePriorities[b])
+                return m_PagePriorities[a] > m_PagePriorities[b];
+            if (m_PageSortScores[a] != m_PageSortScores[b])
+                return m_PageSortScores[a] > m_PageSortScores[b];
+            return a < b;
         });
         m_PagesToLoad.assign(m_PendingSortScratch.begin(), m_PendingSortScratch.end());
     }
@@ -775,7 +861,9 @@ namespace GeometryStreaming
         Graphics::VideoMemoryPressure pressure = Graphics::VideoMemoryPressure::Ample)
     {
         // Reserve capacity by count, including completed pages awaiting upload.
-        const bool allowGrow = (pressure == Graphics::VideoMemoryPressure::Ample);
+        const bool withinHardCap = (s_ActiveBudget.HardBudgetBytes == 0) ||
+            (s_AllocatedBytes + s_ActiveBudget.ChunkSizeBytes <= s_ActiveBudget.HardBudgetBytes);
+        const bool allowGrow = (pressure == Graphics::VideoMemoryPressure::Ample) && withinHardCap;
         if (m_PendingPageCount >= s_ActiveBudget.MaxPendingPages || !EnsureFreeSlots(m_PendingPageCount + 1, allowGrow))
             return false;
         s_IO.Enqueue(MakePageReadRequest(model, pageIndex));
@@ -881,14 +969,26 @@ void GeometryStreaming::ConfigureChunkBudget(const Graphics::DeviceCaps& caps)
     {
         const bool veryTight = (caps.LocalBudgetBytes > 0 && caps.LocalBudgetBytes <= 1024ull * 1024ull * 1024ull);
         s_ConfiguredBudget.ChunkSizeBytes = veryTight ? (8u * 1024u * 1024u) : (16u * 1024u * 1024u);
-        s_ConfiguredBudget.MaxUploadPagesPerFrame = veryTight ? 4u : 8u;
-        s_ConfiguredBudget.MaxPendingPages = 32u;
+        s_ConfiguredBudget.MaxUploadPagesPerFrame = veryTight ? 16u : 32u;
+        s_ConfiguredBudget.MaxPendingPages = veryTight ? 64u : 128u;
+        if (veryTight)
+        {
+            s_ConfiguredBudget.SoftBudgetBytes = 192ull << 20;
+            s_ConfiguredBudget.HardBudgetBytes = 256ull << 20;
+        }
+        else
+        {
+            s_ConfiguredBudget.SoftBudgetBytes = 384ull << 20;
+            s_ConfiguredBudget.HardBudgetBytes = 512ull << 20;
+        }
     }
     else
     {
         s_ConfiguredBudget.ChunkSizeBytes = Renderer::kChunkSizeInBytes;
         s_ConfiguredBudget.MaxUploadPagesPerFrame = kMaxUploadPagesPerFrame;
         s_ConfiguredBudget.MaxPendingPages = kMaxPendingPages;
+        s_ConfiguredBudget.SoftBudgetBytes = 0;
+        s_ConfiguredBudget.HardBudgetBytes = 0;
     }
 }
 
@@ -904,7 +1004,7 @@ uint32_t GeometryStreaming::GetUploadVersion()
 
 float GeometryStreaming::GetAdaptiveLodScale()
 {
-    return s_AdaptiveLod ? std::exp2(s_PressureBias.Bias) : 1.0f;
+    return s_AdaptiveLod ? std::max(std::exp2(s_PressureBias.Bias), s_VgSoftLodScale) : 1.0f;
 }
 
 GeometryStreaming::StreamingStats GeometryStreaming::GetStats()
@@ -925,6 +1025,15 @@ GeometryStreaming::StreamingStats GeometryStreaming::GetStats()
     }
     stats.AllocatedBytes = s_AllocatedBytes;
     stats.PendingIoPages = m_PendingPageCount;
+    stats.SoftBudgetSlots = static_cast<uint32_t>(s_ActiveBudget.SoftBudgetBytes / Renderer::kPageSizeInBytes);
+    stats.HardBudgetSlots = static_cast<uint32_t>(s_ActiveBudget.HardBudgetBytes / Renderer::kPageSizeInBytes);
+    stats.QueuedPages = static_cast<uint32_t>(m_PagesToLoad.size());
+    stats.EvictablePages = s_EvictablePagesLastFrame;
+    stats.EvictedLastFrame = s_EvictedLastFrame;
+    stats.EvictedTotal = s_EvictedTotal;
+    stats.TargetSoftLodScale = s_TargetSoftLodScale;
+    stats.ActualSoftLodScale = s_VgSoftLodScale;
+    stats.PressureBiasScale = std::exp2(s_PressureBias.Bias);
     stats.AdaptiveLodScale = GetAdaptiveLodScale();
     return stats;
 }
@@ -948,8 +1057,117 @@ bool GeometryStreaming::Initialize(const Model& model)
     m_ActiveGroupsDirty = false;
     m_RequestMaskHasMainCull = false;
     m_PagePriorities.assign(numPages, 0);
+    m_PageMaxError.assign(numPages, 0.0f);
+    m_PageWorldSpheres.assign(numPages, DirectX::XMFLOAT4(0.0f, 0.0f, 0.0f, -1.0f));
+    m_PageRequestCounts.assign(numPages, 0u);
+    m_PageSortScores.assign(numPages, 0.0f);
     m_PagesToLoad.clear();
     std::fill_n(m_ReadbackHasMainCull, kNumReadbackBuffers, false);
+
+    // Precompute conservative world bounding spheres per page for camera-distance streaming priority.
+    if (model.m_SceneGraph && model.m_NumNodes > 0u && !model.m_Meshes.empty() && !nodes.empty())
+    {
+        std::vector<Math::Matrix4> localWorldMats(model.m_NumNodes, Math::Matrix4(Math::kIdentity));
+        std::vector<Math::Matrix4> matStack;
+        Math::Matrix4 parent(Math::kIdentity);
+        for (uint32_t ni = 0u; ni < model.m_NumNodes; ++ni)
+        {
+            const GraphNode& gn = model.m_SceneGraph[ni];
+            const Math::Matrix4 xform = gn.skeletonRoot ? gn.xform : (parent * gn.xform);
+            if (gn.matrixIdx < localWorldMats.size())
+                localWorldMats[gn.matrixIdx] = xform;
+            if (gn.hasChildren)
+            {
+                if (gn.hasSibling)
+                    matStack.push_back(parent);
+                parent = xform;
+            }
+            else if (!gn.hasSibling)
+            {
+                if (!matStack.empty())
+                {
+                    parent = matStack.back();
+                    matStack.pop_back();
+                }
+                else
+                {
+                    parent = Math::Matrix4(Math::kIdentity);
+                }
+            }
+        }
+
+        std::unordered_map<uint32_t, DirectX::XMFLOAT4> rootWorldSpheres;
+        rootWorldSpheres.reserve(model.m_Meshes.size());
+        for (const Mesh* mesh : model.m_Meshes)
+        {
+            if (!mesh)
+                continue;
+            const Math::Matrix4 wm = (mesh->matrixIdx < localWorldMats.size())
+                ? localWorldMats[mesh->matrixIdx]
+                : Math::Matrix4(Math::kIdentity);
+            const float sX = static_cast<float>(Math::Length(Math::Vector3(wm.GetX())));
+            const float sY = static_cast<float>(Math::Length(Math::Vector3(wm.GetY())));
+            const float sZ = static_cast<float>(Math::Length(Math::Vector3(wm.GetZ())));
+            const float maxScale = std::max({ sX, sY, sZ, 1e-4f });
+            for (uint32_t d = 0u; d < mesh->numDraws; ++d)
+            {
+                const Mesh::Draw& dr = mesh->draw[d];
+                const Math::Vector3 localCenter(
+                    0.5f * (dr.boundingBoxMin[0] + dr.boundingBoxMax[0]),
+                    0.5f * (dr.boundingBoxMin[1] + dr.boundingBoxMax[1]),
+                    0.5f * (dr.boundingBoxMin[2] + dr.boundingBoxMax[2]));
+                const Math::Vector3 localHalf(
+                    0.5f * (dr.boundingBoxMax[0] - dr.boundingBoxMin[0]),
+                    0.5f * (dr.boundingBoxMax[1] - dr.boundingBoxMin[1]),
+                    0.5f * (dr.boundingBoxMax[2] - dr.boundingBoxMin[2]));
+                const Math::Vector3 worldCenter = Math::Vector3(wm * localCenter);
+                const float worldRadius = static_cast<float>(Math::Length(localHalf)) * maxScale;
+                const DirectX::XMFLOAT4 ws(
+                    static_cast<float>(worldCenter.GetX()),
+                    static_cast<float>(worldCenter.GetY()),
+                    static_cast<float>(worldCenter.GetZ()),
+                    worldRadius);
+                auto [it, inserted] = rootWorldSpheres.emplace(dr.rootNodeIndex, ws);
+                if (!inserted)
+                    MergeWorldSphere(it->second, ws);
+            }
+        }
+
+        std::vector<uint32_t> bvhStack;
+        bvhStack.reserve(64);
+        const uint32_t nodeLimit = static_cast<uint32_t>(nodes.size());
+        for (const auto& [rootNodeIdx, rootSphere] : rootWorldSpheres)
+        {
+            if (rootNodeIdx >= nodeLimit)
+                continue;
+            bvhStack.clear();
+            bvhStack.push_back(rootNodeIdx);
+            while (!bvhStack.empty())
+            {
+                const uint32_t nIdx = bvhStack.back();
+                bvhStack.pop_back();
+                if (nIdx >= nodeLimit)
+                    continue;
+                const Renderer::HierarchyNode& n = nodes[nIdx];
+                if (n.Internal.IsGroup == 0u)
+                {
+                    const uint32_t start = n.Internal.ChildStartIndex;
+                    const uint32_t count = n.Internal.ChildCount;
+                    for (uint32_t ci = 0u; ci < count; ++ci)
+                    {
+                        if (start + ci < nodeLimit)
+                            bvhStack.push_back(start + ci);
+                    }
+                }
+                else if (n.Leaf.GroupIndex < maxGroupSize)
+                {
+                    const uint32_t pageIdx = model.m_GroupMetadatas[n.Leaf.GroupIndex].PageIndex;
+                    if (pageIdx < numPages)
+                        MergeWorldSphere(m_PageWorldSpheres[pageIdx], rootSphere);
+                }
+            }
+        }
+    }
 
     const uint32_t requestWordCount = RequestWordCount(m_GroupCount);
     std::vector<uint32_t> initialRequestMask(requestWordCount, 0u);
@@ -971,6 +1189,11 @@ bool GeometryStreaming::Initialize(const Model& model)
     Graphics::VideoMemoryInfo initMemInfo{};
     Graphics::QueryVideoMemoryInfo(initMemInfo);
     s_PressureBias.Reset(initMemInfo);
+    s_VgSoftLodScale = 1.0f;
+    s_TargetSoftLodScale = 1.0f;
+    s_EvictablePagesLastFrame = 0u;
+    s_EvictedLastFrame = 0u;
+    s_EvictedTotal = 0u;
 
 	uint32_t numNodes = static_cast<uint32_t>(nodes.size());
 	m_HierarchyNodesGPU.Create(L"Hierarchy Nodes GPU", numNodes, sizeof(Renderer::HierarchyNode), nodes.data());
@@ -987,7 +1210,18 @@ bool GeometryStreaming::Initialize(const Model& model)
     {
         const auto& node = nodes[nodeIndex];
         if (node.Internal.IsGroup && node.Leaf.GroupIndex < maxGroupSize)
+        {
             groupNodeIndices[node.Leaf.GroupIndex] = nodeIndex;
+            const uint32_t pageIdx = model.m_GroupMetadatas[node.Leaf.GroupIndex].PageIndex;
+            if (pageIdx < numPages)
+            {
+                const float err = node.MaxParrentError;
+                if (std::isfinite(err))
+                    m_PageMaxError[pageIdx] = std::max(m_PageMaxError[pageIdx], err);
+                else if (std::bit_cast<uint32_t>(err) == 0x7f800000u)
+                    m_PageMaxError[pageIdx] = FLT_MAX;
+            }
+        }
     }
     m_GroupNodeIndicesGPU.Create(L"Group Hierarchy Node Indices", groupCount,
         sizeof(uint32_t), groupNodeIndices.data());
@@ -1008,7 +1242,7 @@ bool GeometryStreaming::Initialize(const Model& model)
 		SRV_GROUP_DATA_LOCATION_BUFFER,
 		m_GroupDataLocationGPU.GetSRV()
 	);
-    const uint32_t workerCount = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 16u);
+    const uint32_t workerCount = std::clamp(std::thread::hardware_concurrency(), 4u, 12u);
     Utility::Printf("GeometryStreaming: IO workers=%u\n", workerCount);
     return s_IO.Start(model.m_StreamingFilePath, workerCount);
 }
@@ -1086,6 +1320,11 @@ void GeometryStreaming::Shutdown()
     m_ActiveGroupsDirty = false;
     m_RequestMaskHasMainCull = false;
     m_PagePriorities.clear();
+    m_PageMaxError.clear();
+    m_PageWorldSpheres.clear();
+    m_PageRequestCounts.clear();
+    m_PageSortScores.clear();
+    s_HasCameraPos = false;
     std::fill_n(m_ReadbackHasMainCull, kNumReadbackBuffers, false);
 	m_DirtyGroupIndices.clear();
 	m_RecycledPageBuffers.clear();
@@ -1107,6 +1346,11 @@ void GeometryStreaming::Shutdown()
     s_AllocatedBytes = 0;
     s_LastAllocationResult = S_OK;
     s_PressureBias.Reset();
+    s_VgSoftLodScale = 1.0f;
+    s_TargetSoftLodScale = 1.0f;
+    s_EvictablePagesLastFrame = 0u;
+    s_EvictedLastFrame = 0u;
+    s_EvictedTotal = 0u;
 	m_HierarchyNodesGPU.Destroy();
     m_GroupNodeIndicesGPU.Destroy();
 	for (auto& chunk : m_GeometryChunksGPU)
@@ -1122,6 +1366,14 @@ void GeometryStreaming::Shutdown()
 	{
 		m_ReadbackRequestMaskBuffer[i].Destroy();
 	}
+}
+
+void GeometryStreaming::SetCameraPosition(const Math::Vector3& cameraPos)
+{
+    s_CameraPos.x = static_cast<float>(cameraPos.GetX());
+    s_CameraPos.y = static_cast<float>(cameraPos.GetY());
+    s_CameraPos.z = static_cast<float>(cameraPos.GetZ());
+    s_HasCameraPos = true;
 }
 
 void GeometryStreaming::NotifyCullFrame()
@@ -1141,6 +1393,27 @@ void GeometryStreaming::Update(uint32_t frameIndex)
     const Graphics::VideoMemoryPressure pressure = Graphics::QueryVideoMemoryPressure(&memInfo);
     s_PressureBias.Update(memInfo, pressure, static_cast<bool>(s_AdaptiveLod), Renderer::IsCullFrozen(),
         6.0f, 0.028f, 0.05f, 0.007f);
+    if (s_AdaptiveLod && !Renderer::IsCullFrozen() && s_ActiveBudget.SoftBudgetBytes > 0)
+    {
+        float targetScale = 1.0f;
+        const uint64_t residentBytes = static_cast<uint64_t>(m_ResidentPages.size()) * Renderer::kPageSizeInBytes;
+        if (residentBytes > s_ActiveBudget.SoftBudgetBytes)
+        {
+            const uint64_t span = std::max<uint64_t>(
+                s_ActiveBudget.HardBudgetBytes > s_ActiveBudget.SoftBudgetBytes
+                    ? (s_ActiveBudget.HardBudgetBytes - s_ActiveBudget.SoftBudgetBytes)
+                    : 0ull,
+                s_ActiveBudget.ChunkSizeBytes);
+            const float ratio = static_cast<float>(residentBytes - s_ActiveBudget.SoftBudgetBytes) / static_cast<float>(span);
+            targetScale = std::clamp(1.0f + ratio * 1.75f, 1.0f, 2.75f);
+        }
+        s_TargetSoftLodScale = targetScale;
+        if (s_VgSoftLodScale < targetScale)
+            s_VgSoftLodScale += std::min(0.04f, targetScale - s_VgSoftLodScale);
+        else
+            s_VgSoftLodScale -= std::min(0.015f, s_VgSoftLodScale - targetScale);
+    }
+    s_EvictedLastFrame = 0u;
 
 	// A frozen/absent main-view cull cannot refresh the pages referenced by
 	// its cached visible list. On resume, wait for feedback from a new cull.
@@ -1178,6 +1451,14 @@ void GeometryStreaming::Update(uint32_t frameIndex)
         UpdateDrainingChunk(pressure);
         UpdatePageResidency(frameIndex, canEvict && hasEvictionFeedback, pressure, now);
         RebuildPendingPages();
+        if (canEvict && hasEvictionFeedback &&
+            s_ActiveBudget.HardBudgetBytes > 0 &&
+            s_AllocatedBytes >= s_ActiveBudget.HardBudgetBytes &&
+            !m_PagesToLoad.empty() &&
+            s_FreeSlotCount <= m_PendingPageCount)
+        {
+            EvictHardCapHeadroom(frameIndex, now);
+        }
     }
 
     SyncMemoryAndAddressTable(frameIndex, pressure, now);
@@ -1270,6 +1551,10 @@ namespace GeometryStreaming
             evictAge = minSafeAge;
         else if (pressure == Graphics::VideoMemoryPressure::Tight || inDrainingChunk)
             evictAge = std::max(16u, minSafeAge);
+        if (s_ActiveBudget.HardBudgetBytes > 0 && s_AllocatedBytes >= s_ActiveBudget.HardBudgetBytes)
+            evictAge = std::min(evictAge, minSafeAge);
+        else if (s_ActiveBudget.SoftBudgetBytes > 0 && s_AllocatedBytes >= s_ActiveBudget.SoftBudgetBytes)
+            evictAge = std::min(evictAge, std::max(16u, minSafeAge));
         return !page.IsPinned && !page.IsLoading && frame >= page.LastUsedFrame && frame - page.LastUsedFrame > evictAge;
     }
 
@@ -1302,11 +1587,20 @@ namespace GeometryStreaming
         page.ResidentIndex = UINT32_MAX;
         page.ChunkIndex = INVALID_CHUNK_INDEX;
         page.SlotIndex = 0;
+        ++s_EvictedLastFrame;
+        ++s_EvictedTotal;
     }
 
     static void UpdatePageResidency(uint32_t currentFrame, bool allowEviction,
         Graphics::VideoMemoryPressure pressure, Clock::time_point now)
     {
+        uint32_t evictableCount = 0u;
+        for (uint32_t pageIndex : m_ResidentPages)
+        {
+            if (CanEvict(m_PageTableCPU[pageIndex], currentFrame, pressure))
+                ++evictableCount;
+        }
+        s_EvictablePagesLastFrame = evictableCount;
         if (!allowEviction) return;
         for (size_t i = 0; i < m_ResidentPages.size(); )
         {
@@ -1316,6 +1610,45 @@ namespace GeometryStreaming
                 EvictPage(pageIndex, m_GroupDataLocations.data(), now);
             else
                 ++i;
+        }
+    }
+
+    static void EvictHardCapHeadroom(uint32_t currentFrame, Clock::time_point now)
+    {
+        constexpr uint32_t kMinSafetyLag = kNumReadbackBuffers + 1u;
+        constexpr uint32_t kHeadroomPages = 16u;
+        std::vector<uint32_t> candidates;
+        candidates.reserve(m_ResidentPages.size());
+        for (uint32_t pageIndex : m_ResidentPages)
+        {
+            const auto& page = m_PageTableCPU[pageIndex];
+            if (page.IsPinned || page.IsLoading)
+                continue;
+            if (static_cast<uint64_t>(currentFrame) >= page.LastUsedFrame + kMinSafetyLag)
+                candidates.push_back(pageIndex);
+        }
+        if (candidates.empty())
+            return;
+
+        // Evict oldest and finest-detail pages first so coarse fallback geometry stays resident.
+        std::sort(candidates.begin(), candidates.end(), [](uint32_t a, uint32_t b) {
+            const uint64_t frameA = m_PageTableCPU[a].LastUsedFrame;
+            const uint64_t frameB = m_PageTableCPU[b].LastUsedFrame;
+            if (frameA != frameB)
+                return frameA < frameB;
+            return m_PageMaxError[a] < m_PageMaxError[b];
+        });
+
+        const size_t targetFree = static_cast<size_t>(m_PendingPageCount) + kHeadroomPages;
+        uint32_t evicted = 0u;
+        for (uint32_t pageIndex : candidates)
+        {
+            if (evicted >= kHeadroomPages || s_FreeSlotCount >= targetFree)
+                break;
+            if (m_PageTableCPU[pageIndex].ChunkIndex == INVALID_CHUNK_INDEX)
+                continue;
+            EvictPage(pageIndex, m_GroupDataLocations.data(), now);
+            ++evicted;
         }
     }
 }

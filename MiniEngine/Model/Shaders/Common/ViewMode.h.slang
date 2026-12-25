@@ -16,6 +16,7 @@
 #define VIEW_MODE_SHOW_VLM_SUN_VIS 12
 #define VIEW_MODE_SHOW_SH9_PROBES 13
 #define VIEW_MODE_SHOW_VLM_PAGE_TABLE 14
+#define VIEW_MODE_SHOW_BAKED_AO 15
 
 uint HashUint(uint value)
 {

@@ -389,11 +389,9 @@ struct Compressed1Header
     float scale;       // Exact power-of-two scale (2^exponent)
 };
 
-// Load a 12-byte 4-byte-aligned D3D12_VERTEX_FORMAT_COMPRESSED1 cluster header.
-Compressed1Header LoadCompressed1Header(ByteAddressBuffer buf, uint posByteOffset)
+// Unpack a 12-byte 4-byte-aligned D3D12_VERTEX_FORMAT_COMPRESSED1 cluster header from preloaded uint3 words.
+Compressed1Header UnpackCompressed1Header(uint3 h)
 {
-    uint3 h = buf.Load3(posByteOffset);
-
     Compressed1Header hdr;
     int ax, ay, az;
     uint bx, by, bz;
@@ -405,6 +403,12 @@ Compressed1Header LoadCompressed1Header(ByteAddressBuffer buf, uint posByteOffse
     hdr.anchor = int3(ax, ay, az);
     hdr.bits   = uint3(bx, by, bz);
     return hdr;
+}
+
+// Load a 12-byte 4-byte-aligned D3D12_VERTEX_FORMAT_COMPRESSED1 cluster header.
+Compressed1Header LoadCompressed1Header(ByteAddressBuffer buf, uint posByteOffset)
+{
+    return UnpackCompressed1Header(buf.Load3(posByteOffset));
 }
 
 // Decode a single vertex position from a D3D12_VERTEX_FORMAT_COMPRESSED1 block.

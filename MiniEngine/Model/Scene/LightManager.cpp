@@ -193,7 +193,7 @@ void Lighting::InitializeResources( void )
 
         if (m_DummySh9ProbeBuffer.GetResource() == nullptr)
         {
-            const float zeroProbe[31] = {};
+            const float zeroProbe[32] = {};
             m_DummySh9ProbeBuffer.Create(L"Dummy Sh9ProbeBuffer", 1u, sizeof(zeroProbe), zeroProbe);
         }
     }
@@ -242,7 +242,7 @@ void Lighting::InitializeResources( void )
             "Lighting: ProbeSphereDebug");
         if (m_ProbeSphereDebugProgram)
         {
-            m_ProbeSphereDebugPSO.SetRasterizerState(RasterizerTwoSided);
+            m_ProbeSphereDebugPSO.SetRasterizerState(RasterizerDefault);
             m_ProbeSphereDebugPSO.SetDepthStencilState(DepthStateReadOnly);
             m_ProbeSphereDebugPSO.SetBlendState(BlendDisable);
             m_ProbeSphereDebugPSO.SetPrimitiveTopologyType(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
@@ -600,8 +600,8 @@ void Lighting::RenderDeferredLighting(
         }
         else
         {
-            binder["g_ProbeGridConstants"]["ProbeCount"].Set(0u);
-            binder["g_ProbeGridConstants"]["GridDim"].Set(DirectX::XMUINT3(0u, 0u, 0u));
+            binder["g_ProbeGridConstants"]["VolumeCount"].Set(0u);
+            binder["g_ProbeGridConstants"]["TotalProbeCount"].Set(0u);
             if (m_DummySh9ProbeBuffer.GetResource() != nullptr)
                 binder.SetRootBufferSRV("g_Sh9ProbeGrid", m_DummySh9ProbeBuffer);
         }

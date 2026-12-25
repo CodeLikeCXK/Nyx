@@ -1,6 +1,7 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "ImGuiManager.h"
 #include "CommandContext.h"
+#include "CommandListManager.h"
 #include "GraphicsCore.h"
 
 #include "imgui.h"
@@ -54,18 +55,50 @@ namespace
         }
     };
 
+    struct DeferredReleaseEntry
+    {
+        ID3D12Resource* Resource = nullptr;
+        uint64_t FenceValue = 0ull;
+    };
+
     static bool s_Initialized = false;
     static Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> s_SrvHeap;
     static DescriptorHeapAllocator s_SrvHeapAlloc;
     static const UINT kSrvHeapSize = 512;
-    static const UINT kFramesInFlight = 3;
+    static const UINT kFramesInFlight = 6;
+    static uint64_t s_SlotFence[kFramesInFlight] = {};
+    static uint32_t s_NextSlotIndex = 0u;
+    static uint32_t s_LastRenderedSlot = 0u;
+    static bool s_HasPendingSlotFence = false;
+    static std::vector<DeferredReleaseEntry> s_DeferredReleases;
+
+    void FlushDeferredReleases(bool forceAll)
+    {
+        CommandQueue& queue = Graphics::g_CommandManager.GetGraphicsQueue();
+        for (size_t i = 0; i < s_DeferredReleases.size(); )
+        {
+            DeferredReleaseEntry& entry = s_DeferredReleases[i];
+            const bool ready = forceAll ||
+                (entry.FenceValue != 0ull && queue.IsFenceComplete(entry.FenceValue));
+            if (ready)
+            {
+                if (entry.Resource != nullptr)
+                    entry.Resource->Release();
+                s_DeferredReleases[i] = s_DeferredReleases.back();
+                s_DeferredReleases.pop_back();
+            }
+            else
+            {
+                ++i;
+            }
+        }
+    }
     static HWND s_Hwnd = nullptr;
     static ImGuiStyle s_BaseStyle;
     static float s_DpiScale = 0.0f;
     static bool s_CaptureMouseFromWndProc = false;
     static bool s_CaptureKeyboardFromWndProc = false;
-    static bool s_MouseButtonsFromWndProc = false;
-    static bool s_LastMouseButtons[5] = { false, false, false, false, false };
+    static bool s_UiModeActive = false;
     static bool s_AltHeld = false;
 
     void UpdateDpiScale()
@@ -132,8 +165,20 @@ namespace ImGuiManager
         {
             s_SrvHeapAlloc.Free(cpuHandle, gpuHandle);
         };
+        initInfo.DeferredReleaseFn = [](ID3D12Resource* resource, void*)
+        {
+            if (resource != nullptr)
+                s_DeferredReleases.push_back({ resource, 0ull });
+        };
+        initInfo.DeferredReleaseUserData = nullptr;
         ImGui_ImplDX12_Init(&initInfo);
 
+        for (uint32_t i = 0u; i < kFramesInFlight; ++i)
+            s_SlotFence[i] = 0ull;
+        s_NextSlotIndex = 0u;
+        s_LastRenderedSlot = 0u;
+        s_HasPendingSlotFence = false;
+        s_DeferredReleases.clear();
         s_Initialized = true;
     }
 
@@ -146,10 +191,21 @@ namespace ImGuiManager
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
 
+        FlushDeferredReleases(true);
+        for (uint32_t i = 0u; i < kFramesInFlight; ++i)
+            s_SlotFence[i] = 0ull;
+        s_NextSlotIndex = 0u;
+        s_LastRenderedSlot = 0u;
+        s_HasPendingSlotFence = false;
+
         s_SrvHeapAlloc.Destroy();
         s_SrvHeap.Reset();
         s_Hwnd = nullptr;
         s_DpiScale = 0.0f;
+        s_UiModeActive = false;
+        s_AltHeld = false;
+        s_CaptureMouseFromWndProc = false;
+        s_CaptureKeyboardFromWndProc = false;
         s_Initialized = false;
     }
 
@@ -165,46 +221,20 @@ namespace ImGuiManager
 
         ImGuiIO& io = ImGui::GetIO();
         s_AltHeld = io.KeyAlt || ((::GetKeyState(VK_MENU) & 0x8000) != 0);
-        io.MouseDrawCursor = s_AltHeld;
+        // Native OS cursor renders crisply once DirectInput mouse is unacquired in UI mode.
+        io.MouseDrawCursor = false;
 
-        if (s_AltHeld && s_Hwnd != nullptr)
+        if (s_UiModeActive && s_Hwnd != nullptr && io.MousePos.x < -1e10f)
         {
             POINT pos;
             if (::GetCursorPos(&pos) && ::ScreenToClient(s_Hwnd, &pos))
                 io.AddMousePosEvent((float)pos.x, (float)pos.y);
-        }
-        if (!s_MouseButtonsFromWndProc)
-        {
-            bool buttons[5] =
-            {
-                (::GetKeyState(VK_LBUTTON) & 0x8000) != 0,
-                (::GetKeyState(VK_RBUTTON) & 0x8000) != 0,
-                (::GetKeyState(VK_MBUTTON) & 0x8000) != 0,
-                (::GetKeyState(VK_XBUTTON1) & 0x8000) != 0,
-                (::GetKeyState(VK_XBUTTON2) & 0x8000) != 0,
-            };
-
-            for (int i = 0; i < 5; ++i)
-            {
-                if (buttons[i] != s_LastMouseButtons[i])
-                    io.AddMouseButtonEvent(i, buttons[i]);
-                s_LastMouseButtons[i] = buttons[i];
-            }
-        }
-        else
-        {
-            s_LastMouseButtons[0] = (::GetKeyState(VK_LBUTTON) & 0x8000) != 0;
-            s_LastMouseButtons[1] = (::GetKeyState(VK_RBUTTON) & 0x8000) != 0;
-            s_LastMouseButtons[2] = (::GetKeyState(VK_MBUTTON) & 0x8000) != 0;
-            s_LastMouseButtons[3] = (::GetKeyState(VK_XBUTTON1) & 0x8000) != 0;
-            s_LastMouseButtons[4] = (::GetKeyState(VK_XBUTTON2) & 0x8000) != 0;
         }
 
         ImGui::NewFrame();
 
         s_CaptureMouseFromWndProc = false;
         s_CaptureKeyboardFromWndProc = false;
-        s_MouseButtonsFromWndProc = false;
     }
 
     void Render(GraphicsContext& context)
@@ -212,11 +242,43 @@ namespace ImGuiManager
         if (!s_Initialized)
             return;
 
+        FlushDeferredReleases(false);
         ImGui::Render();
+
+        ImDrawData* drawData = ImGui::GetDrawData();
+        if (drawData == nullptr || drawData->DisplaySize.x <= 0.0f || drawData->DisplaySize.y <= 0.0f)
+            return;
+
+        // Wait for the GPU fence of the exact ring slot that ImGui_ImplDX12 will overwrite next.
+        const uint32_t slot = s_NextSlotIndex % kFramesInFlight;
+        CommandQueue& queue = Graphics::g_CommandManager.GetGraphicsQueue();
+        if (s_SlotFence[slot] != 0ull && !queue.IsFenceComplete(s_SlotFence[slot]))
+            queue.WaitForFence(s_SlotFence[slot]);
 
         ID3D12DescriptorHeap* heaps[] = { s_SrvHeap.Get() };
         context.GetCommandList()->SetDescriptorHeaps(1, heaps);
-        ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), context.GetCommandList());
+        ImGui_ImplDX12_RenderDrawData(drawData, context.GetCommandList());
+
+        s_LastRenderedSlot = slot;
+        s_HasPendingSlotFence = true;
+        s_NextSlotIndex = (s_NextSlotIndex + 1u) % kFramesInFlight;
+    }
+
+    void NotifyRenderSubmitted(uint64_t fenceValue)
+    {
+        if (!s_Initialized)
+            return;
+
+        if (s_HasPendingSlotFence)
+        {
+            s_SlotFence[s_LastRenderedSlot] = fenceValue;
+            s_HasPendingSlotFence = false;
+        }
+        for (DeferredReleaseEntry& entry : s_DeferredReleases)
+        {
+            if (entry.FenceValue == 0ull)
+                entry.FenceValue = fenceValue;
+        }
     }
 
     ID3D12DescriptorHeap* GetSrvDescriptorHeap()
@@ -234,9 +296,38 @@ namespace ImGuiManager
         if (!s_Initialized)
             return;
 
+        (void)mouseButtons;
         s_CaptureMouseFromWndProc |= mouse;
         s_CaptureKeyboardFromWndProc |= keyboard;
-        s_MouseButtonsFromWndProc |= mouseButtons;
+    }
+
+    void SetUiModeActive(bool active)
+    {
+        if (active == s_UiModeActive)
+            return;
+
+        s_UiModeActive = active;
+        if (!active && s_Initialized)
+            ClearMouseState();
+    }
+
+    bool IsUiModeActive()
+    {
+        return s_UiModeActive;
+    }
+
+    void ClearMouseState()
+    {
+        if (!s_Initialized)
+            return;
+
+        ImGuiIO& io = ImGui::GetIO();
+        for (int i = 0; i < 5; ++i)
+            io.AddMouseButtonEvent(i, false);
+        if (s_Hwnd != nullptr && ::GetCapture() == s_Hwnd)
+            ::ReleaseCapture();
+        s_CaptureMouseFromWndProc = false;
+        s_CaptureKeyboardFromWndProc = false;
     }
 
     bool WantsCaptureMouse()
@@ -245,7 +336,7 @@ namespace ImGuiManager
             return false;
 
         ImGuiIO& io = ImGui::GetIO();
-        return s_AltHeld || s_CaptureMouseFromWndProc || io.WantCaptureMouse;
+        return s_UiModeActive || s_AltHeld || s_CaptureMouseFromWndProc || io.WantCaptureMouse;
     }
 
     bool WantsCaptureKeyboard()
@@ -254,7 +345,15 @@ namespace ImGuiManager
             return false;
 
         ImGuiIO& io = ImGui::GetIO();
-        return s_AltHeld || s_CaptureKeyboardFromWndProc || io.WantCaptureKeyboard;
+        return s_UiModeActive || s_AltHeld || s_CaptureKeyboardFromWndProc || io.WantCaptureKeyboard;
+    }
+
+    bool WantsTextInput()
+    {
+        if (!s_Initialized)
+            return false;
+
+        return ImGui::GetIO().WantTextInput;
     }
 
     bool WantsCaptureInput()

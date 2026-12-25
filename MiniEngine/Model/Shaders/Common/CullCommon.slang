@@ -244,6 +244,34 @@ bool TestForLod(
     return allowedErrorWS * lodFactor >= geometricErrorWS;
 }
 
+bool TestForLodDual(
+    float4x4 worldMatrix,
+    float3 cameraPos,
+    float error,
+    float4 sphereLS,
+    float lodScale,
+    float errorNear,
+    float errorFar,
+    float distNear,
+    float distFar,
+    bool isPerspective)
+{
+    float3 axisX = float3(worldMatrix._m00, worldMatrix._m10, worldMatrix._m20);
+    float3 axisY = float3(worldMatrix._m01, worldMatrix._m11, worldMatrix._m21);
+    float3 axisZ = float3(worldMatrix._m02, worldMatrix._m12, worldMatrix._m22);
+    float uniformScaleUpperBound = max(length(axisX), max(length(axisY), length(axisZ)));
+
+    float4 sphereWS = float4(mul(worldMatrix, float4(sphereLS.xyz, 1.0)).xyz, uniformScaleUpperBound * sphereLS.w);
+    float geometricErrorWS = error * uniformScaleUpperBound;
+
+    float cameraToSphereSurface = max(0.0, length(cameraPos - sphereWS.xyz) - sphereWS.w);
+    float distT = saturate((cameraToSphereSurface - distNear) / max(distFar - distNear, 1e-3f));
+    float pixelErrorThreshold = lerp(errorNear, errorFar, distT);
+    float distanceScale = isPerspective ? cameraToSphereSurface : 1.0;
+    float allowedErrorWS = distanceScale * lodScale * pixelErrorThreshold;
+    return allowedErrorWS >= geometricErrorWS;
+}
+
 bool EvaluateBoundsVisibility(
     float3 bboxMin,
     float3 bboxMax,

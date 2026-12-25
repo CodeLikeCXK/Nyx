@@ -42,6 +42,8 @@
 #include "BfsIndirectDagCuller.h"
 #include "IVisBufferRasterizer.h"
 #include "VertexPullingVisRasterizer.h"
+#include "HlodRuntimeManager.h"
+#include "StaticHlodRenderer.h"
 #include "GpuMemory.h"
 #include "Reconstruction.h"
 
@@ -164,6 +166,7 @@ namespace
 namespace Renderer
 {
 	NumVar PixelErrorThreshold("Renderer/Pixel Error Threshold", 1.0f, 0.5f, 10.0f, 0.25f);
+    NumVar DistanceCullScale("Renderer/Distance Cull Scale", 1.0f, 0.0f, 3.0f, 0.1f);
 	BoolVar FreezeCull("Renderer/Freeze Cull", false);
 
     bool IsCullFrozen()
@@ -174,7 +177,7 @@ namespace Renderer
     const char* ViewModeLabels[] = {
         "Lit", "MeshletLOD", "MeshletID", "MeshletTriangle", "MeshID", "InstanceID", "MaterialID", "VSMPageState",
         "VSMClipmapLevel", "VSMDynamicInvalidation", "CSMShadow", "VLM_Irradiance", "VLM_StaticSunVis", "SH9_Probes",
-        "VLM_PageTable"
+        "VLM_PageTable", "BakedAO"
     };
     EnumVar ViewMode("Visualize/View Mode", 0, _countof(ViewModeLabels), ViewModeLabels);
 
@@ -298,6 +301,13 @@ void Renderer::ConfigureBackends(const Graphics::DeviceCaps& caps, const Lightin
 
     if (caps.Tier == Graphics::FeatureTier::Compatibility)
     {
+        static bool s_AppliedCompatLodDefault = false;
+        if (!s_AppliedCompatLodDefault)
+        {
+            PixelErrorThreshold = 2.5f;
+            s_AppliedCompatLodDefault = true;
+        }
+
         if (!dynamic_cast<BfsIndirectDagCuller*>(s_DagCuller.get()))
         {
             auto bfsCuller = std::make_unique<BfsIndirectDagCuller>();
@@ -711,6 +721,8 @@ void Renderer::Initialize(void)
     ProgramUtils::SetProgram(m_ObjectVelocityPSO, *m_ObjectVelocityProgram);
     m_ObjectVelocityPSO.Finalize();
 
+    StaticHlodRenderer::Initialize();
+
     // Initialize bindless resource descriptor bindings.
     UpdateGlobalDescriptors(true);
     SetBindlessResourceDescriptor(SRV_IBL_CUBE_MAP, GetDefaultTexture(kBlackCubeMap));
@@ -724,6 +736,7 @@ void Renderer::Initialize(void)
     SetBindlessResourceDescriptor(SRV_VLM_PHYS_POOL1, GetDefaultTexture(kWhiteOpaque2D));
     SetBindlessResourceDescriptor(SRV_VLM_PAGE_TABLE, GetDefaultTexture(kBlackOpaque2D));
     SetBindlessResourceDescriptor(SRV_VLM_INSTANCE_LUT, GetDefaultTexture(kBlackOpaque2D));
+    HlodRuntimeManager::EnsureDefaultDescriptorBound();
 
     s_Initialized = true;
 }
@@ -810,6 +823,8 @@ void Renderer::Shutdown(void)
     s_ActiveVlmSystem = nullptr;
     s_ActiveProbeSystem = nullptr;
     s_ActiveLightingPolicy = nullptr;
+    StaticHlodRenderer::Shutdown();
+    HlodRuntimeManager::Shutdown();
     s_DagCuller.reset();
     s_VisRasterizer.reset();
     s_ShadowBackend.reset();
@@ -905,6 +920,13 @@ void Renderer::InstanceCull(
     constants["ViewportWidth"].Set(viewConstants.ViewportWidth);
     constants["ViewportHeight"].Set(viewConstants.ViewportHeight);
     constants["MaxCommands"].Set(DrawCommandManager::GetNumPotentialDrawItems());
+    constants["ViewerPos"].Set(viewConstants.ViewerPos);
+    const float distCullScale =
+        (!disableHZBCull && Graphics::GetDeviceCaps().Tier == Graphics::FeatureTier::Compatibility)
+            ? Renderer::GetDistanceCullScale()
+            : 0.0f;
+    constants["DistanceCullScale"].Set(distCullScale);
+    constants["HlodClusterCount"].Set(HlodRuntimeManager::GetClusterStateBufferCount());
     if (!disableHZBCull)
     {
         constants["PrevViewProjMatrix"].Set(viewConstants.PrevViewProjMatrix);
@@ -951,6 +973,11 @@ uint32_t Renderer::GetDAGCullGroupCount()
 float Renderer::GetPixelErrorThreshold()
 {
     return static_cast<float>(PixelErrorThreshold);
+}
+
+float Renderer::GetDistanceCullScale()
+{
+    return static_cast<float>(DistanceCullScale);
 }
 
 void Renderer::DAGCull(
@@ -1110,11 +1137,10 @@ void Renderer::ResolveVBufferToGBuffer(
 void Renderer::RenderVisibility(
     GraphicsContext& gfxContext,
     const RenderView& view,
-    const FrameConstants& frame)
+    const FrameConstants& frame,
+    bool deferFinalHzb)
 {
     ScopedTimer _profMain(L"Renderer::RenderVisibility", gfxContext);
-    gfxContext.TransitionResource(g_VisibilityBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    gfxContext.ClearColor(g_VisibilityBuffer);
 
     if (DrawCommandManager::GetNumPotentialDrawItems() == 0)
     {
@@ -1134,6 +1160,7 @@ void Renderer::RenderVisibility(
     if (s_DagCuller != nullptr && s_VisRasterizer != nullptr)
     {
         const HZBResources hzbResources = GetSceneHZBResources();
+        const bool hasHzb = hzbResources.IsValid() && m_InstanceCullProgram[0] && m_InstanceCullProgram[1];
         if (!FreezeCull || !view.HasHistory())
         {
             GeometryStreaming::NotifyCullFrame();
@@ -1146,17 +1173,41 @@ void Renderer::RenderVisibility(
             gfxContext.ClearUAV(DrawCommandManager::GetMeshletBatchGPU(), 0);
             gfxContext.TransitionResource(GeometryStreaming::m_GeometryStreamingRequestMaskGPU, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-            Renderer::InstanceCull(
-                gfxContext,
-                view,
-                frame,
-                m_InstanceCullNoHZBProgram.get(),
-                m_InstanceCullNoHZBPSO,
-                nullptr,
-                true);
-            s_DagCuller->CullScene(gfxContext, view, frame, nullptr, 0u);
-            s_VisRasterizer->RasterizeVisibility(gfxContext, view, frame, 0u);
-            gfxContext.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            // Pass 0: frustum + PreviousHZB occlusion cull -> rasterize -> generate CurrentHZB.
+            {
+                ScopedTimer _profPass0(L"Vis Pass 0", gfxContext);
+                if (hasHzb)
+                {
+                    Renderer::InstanceCull(
+                        gfxContext, view, frame,
+                        m_InstanceCullProgram[0].get(), m_InstanceCullPSO[0], &hzbResources, false);
+                }
+                else
+                {
+                    Renderer::InstanceCull(
+                        gfxContext, view, frame,
+                        m_InstanceCullNoHZBProgram.get(), m_InstanceCullNoHZBPSO, nullptr, true);
+                }
+                s_DagCuller->CullScene(gfxContext, view, frame, hasHzb ? &hzbResources : nullptr, 0u);
+                s_VisRasterizer->RasterizeVisibility(gfxContext, view, frame, 0u);
+                gfxContext.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                if (hasHzb)
+                    Renderer::GetCurrentHZB().GenerateHZB(gfxContext, g_SceneDepthBuffer);
+            }
+
+            // Pass 1: re-test ONLY Pass 0 rejected (PrevHZB-occluded) instances, nodes, and meshlet groups against CurrentHZB.
+            if (hasHzb && view.HasHistory())
+            {
+                ScopedTimer _profPass1(L"Vis Pass 1", gfxContext);
+                s_DagCuller->CullScene(gfxContext, view, frame, &hzbResources, 1u);
+                s_VisRasterizer->RasterizeVisibility(gfxContext, view, frame, 1u);
+                gfxContext.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                if (!deferFinalHzb)
+                    Renderer::GetCurrentHZB().GenerateHZB(gfxContext, g_SceneDepthBuffer);
+            }
+
+            if (auto* bfsCuller = dynamic_cast<BfsIndirectDagCuller*>(s_DagCuller.get()))
+                bfsCuller->CaptureAndReadbackStats(gfxContext);
         }
         else
         {
@@ -1164,10 +1215,19 @@ void Renderer::RenderVisibility(
             if (bfsCuller != nullptr)
                 bfsCuller->EmitDrawInstancedArgs(gfxContext, 0u);
             s_VisRasterizer->RasterizeVisibility(gfxContext, view, frame, 0u);
+            if (hasHzb && view.HasHistory())
+            {
+                if (bfsCuller != nullptr)
+                    bfsCuller->EmitDrawInstancedArgs(gfxContext, 1u);
+                s_VisRasterizer->RasterizeVisibility(gfxContext, view, frame, 1u);
+            }
             gfxContext.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
         return;
     }
+
+    gfxContext.TransitionResource(g_VisibilityBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    gfxContext.ClearColor(g_VisibilityBuffer);
 
     if (!FreezeCull || !view.HasHistory())
     {
@@ -1274,7 +1334,8 @@ void Renderer::RenderVisibility(
 
         {
             gfxContext.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            Renderer::GetCurrentHZB().GenerateHZB(gfxContext, g_SceneDepthBuffer);
+            if (!deferFinalHzb)
+                Renderer::GetCurrentHZB().GenerateHZB(gfxContext, g_SceneDepthBuffer);
         }
     }
     else
@@ -1578,4 +1639,27 @@ HZBResources Renderer::GetSceneHZBResources()
         g_FurthestHZB,
         m_SceneHZBDescriptors,
         TemporalEffects::GetFrameIndexMod2());
+}
+
+VisCullStats Renderer::GetLastVisCullStats()
+{
+    if (auto* bfsCuller = dynamic_cast<BfsIndirectDagCuller*>(s_DagCuller.get()))
+        return bfsCuller->GetLastVisCullStats();
+    return {};
+}
+
+void Renderer::FinalizeSceneHZB(
+    GraphicsContext& gfxContext,
+    const RenderView& view,
+    bool forceGenerate)
+{
+    gfxContext.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    gfxContext.FlushResourceBarriers();
+
+    const HZBResources hzbResources = GetSceneHZBResources();
+    const bool hasHzb = hzbResources.IsValid() && m_InstanceCullProgram[0] && m_InstanceCullProgram[1];
+    if (!FreezeCull && hasHzb && (view.HasHistory() || forceGenerate))
+    {
+        Renderer::GetCurrentHZB().GenerateHZB(gfxContext, g_SceneDepthBuffer);
+    }
 }

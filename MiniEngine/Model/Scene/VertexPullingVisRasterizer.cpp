@@ -110,7 +110,9 @@ namespace Renderer
         ctx.TransitionResource(m_VisBufferR32, D3D12_RESOURCE_STATE_RENDER_TARGET);
         ctx.TransitionResource(g_SceneDepthBuffer, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         ctx.TransitionResource(*m_DrawArgsBuffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        ctx.TransitionResource(DrawCommandManager::GetTaskQueueStateGPU(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         ctx.TransitionResource(DrawCommandManager::GetVisibleMeshletBufferGPU(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.TransitionResource(DrawCommandManager::GetVisibleMeshletRasterMetaGPU(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         ctx.FlushResourceBarriers();
 
         if (passIdx == 0)
@@ -127,43 +129,51 @@ namespace Renderer
         ctx.SetDescriptorHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Renderer::s_TextureHeap.GetHeapPointer());
         ctx.SetDescriptorHeap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, Renderer::s_SamplerHeap.GetHeapPointer());
 
-        // Pass A: Opaque single-sided unflipped geometry [0 .. halfCap) — zero discard, HW backface cull, full Early-Z/LRZ.
+        // Pass A: Opaque single-sided unflipped geometry (buckets 0..2: <=32, <=64, <=84 tris) — zero discard, HW backface cull, full Early-Z/LRZ.
         {
-            ProgramBinder binder(*m_OpaqueProgram, ctx);
-            binder.SetRootSignature();
-            ctx.SetPipelineState(m_OpaqueVsPsPSO);
+            ScopedTimer _tOpaque(L"Vis Opaque Raster", ctx);
+            for (uint32_t b = 0u; b < VIS_TRI_BUCKETS_PER_QUEUE; ++b)
+            {
+                ProgramBinder binder(*m_OpaqueProgram, ctx);
+                binder.SetRootSignature();
+                ctx.SetPipelineState(m_OpaqueVsPsPSO);
 
-            ProgramVar cb = binder["g_VBufferVS"];
-            cb["ViewProjMatrix"].Set(vc.ViewProjMatrix);
-            cb["CommandStartOffset"].Set(passIdx);
-            cb["MaxVisibleMeshlets"].Set(m_MaxVisibleMeshlets);
+                ProgramVar cb = binder["g_VBufferVS"];
+                cb["ViewProjMatrix"].Set(vc.ViewProjMatrix);
+                cb["CommandStartOffset"].Set(passIdx * VIS_TOTAL_BUCKETS + b);
+                cb["MaxVisibleMeshlets"].Set(m_MaxVisibleMeshlets);
 
-            ProgramVar commonCb = binder["g_CommonResources"];
-            commonCb["BindlessResourcesBaseIndex"].Set(frame.BindlessResourcesBaseIndex);
-            commonCb["FrameIndexMod2"].Set(frame.FrameIndexMod2);
-            binder.Apply();
+                ProgramVar commonCb = binder["g_CommonResources"];
+                commonCb["BindlessResourcesBaseIndex"].Set(frame.BindlessResourcesBaseIndex);
+                commonCb["FrameIndexMod2"].Set(frame.FrameIndexMod2);
+                binder.Apply();
 
-            ctx.ExecuteIndirect(m_DrawIndirectSig, *m_DrawArgsBuffer, 0u, 1u);
+                ctx.ExecuteIndirect(m_DrawIndirectSig, *m_DrawArgsBuffer, b * sizeof(D3D12_DRAW_ARGUMENTS), 1u);
+            }
         }
 
-        // Pass B: Alpha-test / two-sided / mirrored geometry [halfCap .. MaxVisibleMeshlets).
+        // Pass B: Alpha-test / two-sided / mirrored geometry (buckets 3..5: <=32, <=64, <=84 tris).
         if (m_AlphaTestProgram)
         {
-            ProgramBinder binder(*m_AlphaTestProgram, ctx);
-            binder.SetRootSignature();
-            ctx.SetPipelineState(m_AlphaTestVsPsPSO);
+            ScopedTimer _tAlpha(L"Vis AlphaTest/2Sided Raster", ctx);
+            for (uint32_t b = VIS_TRI_BUCKETS_PER_QUEUE; b < VIS_TOTAL_BUCKETS; ++b)
+            {
+                ProgramBinder binder(*m_AlphaTestProgram, ctx);
+                binder.SetRootSignature();
+                ctx.SetPipelineState(m_AlphaTestVsPsPSO);
 
-            ProgramVar cb = binder["g_VBufferVS"];
-            cb["ViewProjMatrix"].Set(vc.ViewProjMatrix);
-            cb["CommandStartOffset"].Set(2u + passIdx);
-            cb["MaxVisibleMeshlets"].Set(m_MaxVisibleMeshlets);
+                ProgramVar cb = binder["g_VBufferVS"];
+                cb["ViewProjMatrix"].Set(vc.ViewProjMatrix);
+                cb["CommandStartOffset"].Set(passIdx * VIS_TOTAL_BUCKETS + b);
+                cb["MaxVisibleMeshlets"].Set(m_MaxVisibleMeshlets);
 
-            ProgramVar commonCb = binder["g_CommonResources"];
-            commonCb["BindlessResourcesBaseIndex"].Set(frame.BindlessResourcesBaseIndex);
-            commonCb["FrameIndexMod2"].Set(frame.FrameIndexMod2);
-            binder.Apply();
+                ProgramVar commonCb = binder["g_CommonResources"];
+                commonCb["BindlessResourcesBaseIndex"].Set(frame.BindlessResourcesBaseIndex);
+                commonCb["FrameIndexMod2"].Set(frame.FrameIndexMod2);
+                binder.Apply();
 
-            ctx.ExecuteIndirect(m_DrawIndirectSig, *m_DrawArgsBuffer, sizeof(D3D12_DRAW_ARGUMENTS), 1u);
+                ctx.ExecuteIndirect(m_DrawIndirectSig, *m_DrawArgsBuffer, b * sizeof(D3D12_DRAW_ARGUMENTS), 1u);
+            }
         }
 
         SplitAlphaTestQueue(ctx);
